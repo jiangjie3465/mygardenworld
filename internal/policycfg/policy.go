@@ -113,6 +113,11 @@ func Normalize(p *pb.Policy) *pb.Policy {
 	if cp.Basic.Reputation == nil {
 		cp.Basic.Reputation = proto.Clone(def.Basic.Reputation).(*pb.ReputationPolicy)
 	}
+	if cp.Basic.ServerErrorFreshLoginMaxAttempts <= 0 {
+		cp.Basic.ServerErrorFreshLoginMaxAttempts = def.Basic.ServerErrorFreshLoginMaxAttempts
+	} else if cp.Basic.ServerErrorFreshLoginMaxAttempts > 10 {
+		cp.Basic.ServerErrorFreshLoginMaxAttempts = 10
+	}
 	if cp.Basic.Reputation.Threshold <= 0 {
 		cp.Basic.Reputation.Threshold = def.Basic.Reputation.Threshold
 	}
@@ -142,6 +147,7 @@ func Normalize(p *pb.Policy) *pb.Policy {
 	if cp.Basic.Pearl == nil {
 		cp.Basic.Pearl = proto.Clone(def.Basic.Pearl).(*pb.PearlPolicy)
 	}
+	cp.Basic.Pearl.CollectIntervalSeconds = int32(automation.PearlCollectInterval(cp.Basic.Pearl) / time.Second)
 	if cp.Basic.Shop == nil {
 		cp.Basic.Shop = proto.Clone(def.Basic.Shop).(*pb.ShopPolicy)
 	}
@@ -195,6 +201,39 @@ func Normalize(p *pb.Policy) *pb.Policy {
 	normalizeFriendSteal(cp.Plant.FriendSteal, def.Plant.FriendSteal)
 	if cp.Plant.Elves == nil {
 		cp.Plant.Elves = proto.Clone(def.Plant.Elves).(*pb.FlowerElvesPolicy)
+	}
+	if ep := cp.Plant.ElvesPlant; ep != nil {
+		seenFriends := make(map[int64]struct{}, len(ep.FriendUids))
+		friendUIDs := make([]int64, 0, len(ep.FriendUids))
+		for _, uid := range ep.FriendUids {
+			if uid <= 0 {
+				continue
+			}
+			if _, exists := seenFriends[uid]; exists {
+				continue
+			}
+			seenFriends[uid] = struct{}{}
+			friendUIDs = append(friendUIDs, uid)
+		}
+		sort.Slice(friendUIDs, func(i, j int) bool { return friendUIDs[i] < friendUIDs[j] })
+		ep.FriendUids = friendUIDs
+		if ep.MainFlowerId <= 0 || ep.SecondaryFlowerId <= 0 || ep.MainFlowerId == ep.SecondaryFlowerId {
+			ep.Enabled = false
+		}
+		if ep.Enabled {
+			if _, ok := state.FlowerElvesBookByPair(ep.MainFlowerId, ep.SecondaryFlowerId); !ok {
+				ep.Enabled = false
+			}
+		}
+		if ep.MainLandCount < 0 {
+			ep.MainLandCount = 0
+		}
+		if ep.ElvesSpawnCap < 0 {
+			ep.ElvesSpawnCap = 0
+		}
+		if ep.HarvestDelaySeconds < 0 {
+			ep.HarvestDelaySeconds = 0
+		}
 	}
 	if cp.Plant.Market == nil {
 		cp.Plant.Market = proto.Clone(def.Plant.Market).(*pb.FlowerMarketPolicy)

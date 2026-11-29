@@ -65,6 +65,8 @@ import com.silkage.mygardenworld.feature.workspace.PolicyLens.cultivateShop
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.customer
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.cyclicNote
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.cyclicStory
+import com.silkage.mygardenworld.feature.workspace.PolicyLens.elves
+import com.silkage.mygardenworld.feature.workspace.PolicyLens.elvesPlant
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.flowerArt
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.friendSteal
 import com.silkage.mygardenworld.feature.workspace.PolicyLens.pearl
@@ -262,11 +264,14 @@ private fun LazyListScope.basicSection(policy: Policy, workspace: WorkspaceUiSta
                 "默认开启：有待处理兑换码时可建立游戏会话，可能挤下正在使用的游戏客户端。关闭后仅复用本来就在线的账号，兑换码会保留到下次上线。",
             ) { v -> edit { it.basic { redeemConnectMode = if (v) RedeemConnectMode.REDEEM_CONNECT_MODE_AUTO else RedeemConnectMode.REDEEM_CONNECT_MODE_ONLINE_ONLY } } }
             SwitchRow(
-                "5000 异常后允许重新登录",
+                "异常后重新认证",
                 b.serverErrorFreshLoginEnabled,
                 editable,
-                "默认关闭。开启后，5000 首次保护冷却结束且额度可用时，直接重新认证，不先重试旧会话，可能挤下手机端。每次异常最多一次，两次尝试至少间隔 30 分钟；暂停时不尝试，暂停/启动不会重置冷却和额度。与自动挤号设置独立，业务核验通过后才恢复操作。",
+                "默认关闭。开启后，5000、97777 或 97778 请求保护冷却结束时会尝试重新认证，可能挤下手机端。尝试至少间隔 30 分钟，核验通过后恢复操作并清零计数。",
             ) { v -> edit { it.basic { serverErrorFreshLoginEnabled = v } } }
+            BoundedNumberRow("自动重新认证次数上限", b.serverErrorFreshLoginMaxAttempts.toLong().takeIf { it > 0 } ?: 3,
+                editable && b.serverErrorFreshLoginEnabled, "仅用于同一次异常的自动恢复，重启仍保留计数。", min = 1, max = 10,
+            ) { v -> edit { it.basic { serverErrorFreshLoginMaxAttempts = v.toInt() } } }
         }
     }
     item {
@@ -293,6 +298,10 @@ private fun LazyListScope.basicSection(policy: Policy, workspace: WorkspaceUiSta
     item {
         val p = policy.basic.pearl
         SectionCard("珍珠", defaultOpen = false) {
+            SwitchRow("自动收取珍珠产出", p.collectEnabled, editable, "默认关闭。独立于雇佣、免费领取和开珍珠。") { v -> edit { it.pearl { collectEnabled = v } } }
+            BoundedNumberRow("产出收取间隔（秒）", p.collectIntervalSeconds.toLong().takeIf { it > 0 } ?: 300, editable, min = 60, max = 3600) { v ->
+                edit { it.pearl { collectIntervalSeconds = v.toInt() } }
+            }
             SwitchRow("免费珍珠", p.freeEnabled, editable) { v -> edit { it.pearl { freeEnabled = v } } }
             SwitchRow("安全雇佣劳工", p.autoHireEnabled, editable) { v -> edit { it.pearl { autoHireEnabled = v } } }
             BoundedNumberRow("雇佣等级上限（0=不限）", p.maxHireLevel.toLong(), editable) { v -> edit { it.pearl { maxHireLevel = v.toInt() } } }
@@ -468,6 +477,55 @@ private fun LazyListScope.gardenSection(policy: Policy, workspace: WorkspaceUiSt
             )
         }
     }
+    item {
+        val p = policy.plant.elves
+        SectionCard("密令免费奖励", defaultOpen = false) {
+            val flowerPass = settingStatus(workspace.capabilities, "plant.flower_pass")
+            val elvesPass = settingStatus(workspace.capabilities, "plant.elves_pass")
+            StatusSwitchRow("花之密令等级", p.flowerPassRewardEnabled, editable, status = flowerPass) { v -> edit { it.elves { flowerPassRewardEnabled = v } } }
+            StatusSwitchRow("花之密令任务", p.flowerPassTaskRewardEnabled, editable, status = flowerPass) { v -> edit { it.elves { flowerPassTaskRewardEnabled = v } } }
+            StatusSwitchRow("花灵密令等级", p.passRewardEnabled, editable, status = elvesPass) { v -> edit { it.elves { passRewardEnabled = v } } }
+            StatusSwitchRow("花灵密令任务", p.passTaskRewardEnabled, editable, status = elvesPass) { v -> edit { it.elves { passTaskRewardEnabled = v } } }
+        }
+    }
+    item {
+        val p = policy.plant.elvesPlant
+        val aid = policy.plant.elves
+        val garden = workspace.state?.takeIf { it.hasGarden() }?.garden
+        SectionCard("花灵种植与协助", defaultOpen = false) {
+            SwitchRow("花灵主副花种植", p.enabled, editable, "按主花地块数分配地块，竞赛种植任务优先。") { v -> edit { it.elvesPlant { enabled = v } } }
+            BoundedNumberRow("主花 ID", p.mainFlowerId.toLong(), editable, "主花和副花须组成有效的花灵配方。", max = Int.MAX_VALUE.toLong()) { v -> edit { it.elvesPlant { mainFlowerId = v.toInt() } } }
+            BoundedNumberRow("副花 ID", p.secondaryFlowerId.toLong(), editable, max = Int.MAX_VALUE.toLong()) { v -> edit { it.elvesPlant { secondaryFlowerId = v.toInt() } } }
+            BoundedNumberRow("主花地块数", p.mainLandCount.toLong().takeIf { it > 0 } ?: 4, editable, min = 1, max = Int.MAX_VALUE.toLong()) { v -> edit { it.elvesPlant { mainLandCount = v.toInt() } } }
+            SwitchRow("花灵种植使用加速券", p.useSpeedUpTicket, editable) { v -> edit { it.elvesPlant { useSpeedUpTicket = v } } }
+            BoundedNumberRow("花灵数量上限", p.elvesSpawnCap.toLong(), editable, "达到上限后停止加速。0 表示不限制。", max = Int.MAX_VALUE.toLong()) { v -> edit { it.elvesPlant { elvesSpawnCap = v.toInt() } } }
+            BoundedNumberRow("副花延时收获（秒）", p.harvestDelaySeconds.toLong(), editable, max = Int.MAX_VALUE.toLong()) { v -> edit { it.elvesPlant { harvestDelaySeconds = v.toInt() } } }
+            SwitchRow("夜间收取成熟花灵", p.nightHarvestEnabled, editable, "北京时间 22:00 后收取已有花灵的成熟地块。") { v -> edit { it.elvesPlant { nightHarvestEnabled = v } } }
+            SwitchRow("申请协助", aid.requestAid, editable) { v -> edit { it.elves { requestAid = v } } }
+            SwitchRow("领取协助", aid.receiveAid, editable) { v -> edit { it.elves { receiveAid = v } } }
+            SwitchRow("协助好友", aid.helpFriend, editable) { v -> edit { it.elves { helpFriend = v } } }
+            StatusSwitchRow("摸取指定好友花灵", p.stealFriendElvesEnabled, editable,
+                "仅访问已选好友，共用好友摸花次数。", settingStatus(workspace.capabilities, "plant.friend_steal_elves"),
+            ) { v -> edit { it.elvesPlant { stealFriendElvesEnabled = v } } }
+            if (p.stealFriendElvesEnabled) {
+                when {
+                    garden?.friendTouchFriendsObserved != true -> Note("保存后会先同步游戏好友，再选择目标。")
+                    garden.friendTouchFriendsCount == 0 -> Note("游戏好友列表为空。")
+                    else -> garden.friendTouchFriendsList.forEach { friend ->
+                        val uid = friend.uid
+                        SwitchRow(friend.name.trim().ifBlank { "好友 ${uid}" }, uid in p.friendUidsList, editable, "UID ${uid}") { checked ->
+                            edit {
+                                it.elvesPlant {
+                                    val selected = if (checked) (friendUidsList + uid).distinct() else friendUidsList.filter { id -> id != uid }
+                                    clearFriendUids().addAllFriendUids(selected)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -630,6 +688,7 @@ private fun LazyListScope.unionSection(policy: Policy, workspace: WorkspaceUiSta
         val f = policy.union.flower
         SectionCard("公会分享与摸花", defaultOpen = false) {
             SwitchRow("自动摸花", f.takeEnabled, editable) { v -> edit { it.unionFlower { takeEnabled = v } } }
+            SwitchRow("只摸库存为零的花", f.takeZeroInventoryOnly, editable, "每种花先取一次，库存更新后再判断。") { v -> edit { it.unionFlower { takeZeroInventoryOnly = v } } }
             SegmentedRow("摸花模式", f.takeMode.or(SelectionMode.SELECTION_MODE_QUALITY), SELECTION_MODES, editable) { v -> edit { it.unionFlower { takeMode = v } } }
             QualityRow("摸花品质", f.takeQualitiesList, editable) { v -> edit { it.unionFlower { clearTakeQualities().addAllTakeQualities(v) } } }
             PickerRow(
@@ -660,6 +719,9 @@ private fun LazyListScope.unionSection(policy: Policy, workspace: WorkspaceUiSta
             SwitchRow("自动启停", r.autoStopOnQuotaDone, editable, "按基础次数加游戏内已购买次数判断，全部用完后停止接取；同步到新增可用次数后继续，不会自动购买次数。已接任务仍继续处理。关闭后仅在服务端提示次数用尽时停止接取") { v -> edit { it.unionRace { autoStopOnQuotaDone = v } } }
             SwitchRow("避免接取已有进度任务", if (r.hasAvoidProgressedTasks()) r.avoidProgressedTasks else true, editable, "跳过其他成员退出后留下进度的任务，同时约束自动与手动接取；已经持有的任务不受影响") { v -> edit { it.unionRace { avoidProgressedTasks = v } } }
             SwitchRow("种植任务使用加速卡", r.useSpeedupTicketInTask, editable, "已接种植收获任务全程可用加速卡。关闭时仍强制保底：任务最后 10 分钟自动对竞赛花使用加速卡") { v -> edit { it.unionRace { useSpeedupTicketInTask = v } } }
+            BoundedNumberRow("种植任务目标花库存上限", r.plantHarvestMaxInventory.toLong(), editable,
+                "新接取的种植收获任务中，目标花库存超过此值时跳过。0 表示不限制。", max = Int.MAX_VALUE.toLong(),
+            ) { v -> edit { it.unionRace { plantHarvestMaxInventory = v.toInt() } } }
             BoundedNumberRow("最低任务分", r.minTaskScore.toLong(), editable, "自动接取会跳过分数不高于此值的任务；只有另行开启自动放弃后，已接任务才会受此限制。0 表示不限制") { v -> edit { it.unionRace { minTaskScore = v.toInt() } } }
             SwitchRow("只接已升级任务", r.onlyUpgradeTask, editable, "只接取已被升级的任务（积分加成更高）") { v -> edit { it.unionRace { onlyUpgradeTask = v } } }
             SwitchRow("排除他人升级任务", r.excludeOthersUpgradeTask, editable, "仅排除明确由其他成员升级的任务；未记录升级人的任务仍按其余条件筛选，已被接取的任务始终跳过。适用于自动与手动接取，不影响已持有任务") { v -> edit { it.unionRace { excludeOthersUpgradeTask = v } } }
@@ -694,7 +756,7 @@ private fun LazyListScope.activitiesSection(policy: Policy, capabilities: List<F
             StatusSwitchRow("启用", n.enabled, editable, status = settingStatus(capabilities, "activity.cyclicNote")) { v -> edit { it.cyclicNote { enabled = v } } }
             SwitchRow("自动领取任务奖励", n.autoClaimTaskRewards, editable) { v -> edit { it.cyclicNote { autoClaimTaskRewards = v } } }
             SwitchRow("自动领取积分奖励", n.autoClaimProgressBoxes, editable) { v -> edit { it.cyclicNote { autoClaimProgressBoxes = v } } }
-            SwitchRow("驱动已启用模块完成任务", n.satisfyTasks, editable) { v -> edit { it.cyclicNote { satisfyTasks = v } } }
+            SwitchRow("按任务缺口自动完成", n.satisfyTasks, editable, "按当前任务所需执行，完成后停止额外操作，仍遵守资源与安全限制。") { v -> edit { it.cyclicNote { satisfyTasks = v } } }
         }
     }
     item {

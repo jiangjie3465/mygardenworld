@@ -25,28 +25,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mygardenworld.v1.AccountDeletionProgress
 import com.mygardenworld.v1.MaintenanceView
-import com.mygardenworld.v1.Policy
+import com.mygardenworld.v1.RunnerDiagnostics
 import com.silkage.mygardenworld.core.ui.CloudColors
 import com.silkage.mygardenworld.core.ui.Format
 
-/**
- * Recovery guidance for the 5000 request protection. Start/pause does not end
- * the cooldown, but an explicit start authorizes one fresh login for the
- * current incident; the policy switch makes later incidents recover unattended.
- */
-fun restrictionHint(issues: List<String>, policy: Policy?): String? {
-    if (issues.none { it.contains("5000") }) return null
-    if (policy == null) return "账号处于 5000 请求保护，冷却结束后核验恢复；手动启动可允许本次使用一次重新认证。"
-    if (policy.basic.serverErrorFreshLoginEnabled) {
-        if (!policy.automationEnabled) return "账号处于 5000 请求保护，已允许冷却结束后重新认证；启用自动化后会在冷却结束时自动核验恢复。"
-        return "账号处于 5000 请求保护，已允许冷却结束后重新认证，请等待冷却结束后的自动核验。"
+fun restrictionHint(diagnostics: RunnerDiagnostics?): String? {
+    if (diagnostics?.requestsPaused != true) return null
+    return if (diagnostics.requestRetryAtMs > 0) {
+        "预计 ${Format.dayClock(diagnostics.requestRetryAtMs)} 后尝试核验，成功后恢复操作。也可手动启动账号，立即尝试一次登录。"
+    } else {
+        "可检查「异常后重新认证」设置，或手动启动账号，立即尝试一次登录。"
     }
-    return "账号处于 5000 请求保护。若缓存会话不可用，手动启动账号（或启用自动化）后，冷却结束时会使用本次唯一一次重新认证恢复；" +
-        "开启「5000 异常后允许重新登录」并保存可让以后自动恢复。重新认证可能挤下手机端。"
 }
 
 @Composable
-fun AccountIssuesBanner(issues: List<String>, hint: String?, onOpenSettings: (() -> Unit)?, modifier: Modifier = Modifier) {
+fun AccountIssuesBanner(issues: List<String>, hint: String?, onOpenSettings: (() -> Unit)?, modifier: Modifier = Modifier, title: String = "异常信息") {
     if (issues.isEmpty()) return
     var expanded by rememberSaveable { mutableStateOf(true) }
     Column(
@@ -58,11 +51,11 @@ fun AccountIssuesBanner(issues: List<String>, hint: String?, onOpenSettings: (()
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("异常信息" + if (issues.size > 1) "（${issues.size}）" else "", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+            Text(title + if (issues.size > 1) "（${issues.size}）" else "", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
             Text(if (expanded) "收起" else "展开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
         }
         if (!expanded) {
-            Text(issues.last(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(issues.first(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 1, overflow = TextOverflow.Ellipsis)
             return@Column
         }
         issues.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }

@@ -15,19 +15,22 @@ import (
 )
 
 type operationAttempt struct {
-	op                         *automation.PlannedOp
-	args                       any
-	startedAt                  time.Time
-	goldBefore                 int32
-	levelBefore                int32
-	waterDropsBefore           int32
-	scoreBefore                int32
-	scoreBeforeSet             bool
-	friendStealUsedBefore      int32
-	friendStealUsedBeforeSet   bool
-	friendStealBoughtBefore    int32
-	friendStealBoughtBeforeSet bool
-	shopOfferBefore            *state.ShopCultivateOfferView
+	op                           *automation.PlannedOp
+	args                         any
+	startedAt                    time.Time
+	goldBefore                   int32
+	levelBefore                  int32
+	waterDropsBefore             int32
+	scoreBefore                  int32
+	scoreBeforeSet               bool
+	friendStealUsedBefore        int32
+	friendStealUsedBeforeSet     bool
+	friendStealElvesCntBefore    int32
+	friendStealElvesCntBeforeSet bool
+	friendStealElvesInvBefore    int32
+	friendStealBoughtBefore      int32
+	friendStealBoughtBeforeSet   bool
+	shopOfferBefore              *state.ShopCultivateOfferView
 }
 
 type operationResult struct {
@@ -163,6 +166,9 @@ func (r *Runner) handleOperationArgsFailure(ctx context.Context, op *automation.
 
 func (r *Runner) emitOperationPlanned(attempt operationAttempt) {
 	message := fmt.Sprintf("计划执行 %s%s", opDesc(attempt.op), r.opSuffix(attempt.op))
+	if attempt.op.CyclicNoteDrive != nil {
+		message += " · 花笺集芳任务补做"
+	}
 	if attempt.op.Kind == clientproto.RPCFmlRaceGetTaskList.String() && strings.TrimSpace(attempt.op.Reason) != "" {
 		message += ": " + strings.TrimSpace(attempt.op.Reason)
 	}
@@ -179,6 +185,35 @@ func (r *Runner) emitOperationPlanned(attempt operationAttempt) {
 
 func (r *Runner) handleOperationError(ctx context.Context, result operationResult) error {
 	op, args, err := result.op, result.args, result.err
+	var collectionDeferred *pearlCollectDeferredError
+	if op.Kind == clientproto.RPCPearlPlaceRecvOneKey.String() && errors.As(err, &collectionDeferred) {
+		// Local admission is not a failed RPC and must not add retry backoff
+		// or erase an earlier real failure. The pacer/current policy owns it.
+		r.emit(Event{Kind: "operation_deferred", Category: op.Category, Domain: op.Domain,
+			Action: "blocked", Label: operationEventLabel(op), Level: "info",
+			Message: collectionDeferred.Error(), PayloadJSON: operationPayload(op, args, nil, err)})
+		r.logOperation(ctx, op.Kind, args, map[string]any{"error": err.Error(), "stage": "collection_not_sent"})
+		return nil
+	}
+	var taken *pearlHireCandidateTakenError
+	if op.Kind == clientproto.RPCPearlPlaceHire.String() && errors.As(err, &taken) {
+		r.clearOperationCooldown(op)
+		r.emit(Event{Kind: "operation_deferred", Category: op.Category, Domain: op.Domain,
+			Action: "blocked", Label: operationEventLabel(op), Level: "info",
+			Message: taken.Error(), PayloadJSON: operationPayload(op, args, nil, err)})
+		r.logOperation(ctx, op.Kind, args, map[string]any{"error": taken.Error(), "stage": "candidate_taken"})
+		return nil
+	}
+	if isFriendStealElvesUnavailableError(op, err) {
+		r.state.MarkFriendStealElvesLandUnavailable(op.TargetUID, op.TargetID)
+		r.state.ClearFriendElvesSkipEnter(op.TargetUID)
+		r.emit(Event{Kind: "operation_deferred", Category: op.Category, Domain: op.Domain,
+			Action: "blocked", Label: operationEventLabel(op), Level: "warn",
+			Message:     fmt.Sprintf("%s 已跳过: 服务端提示该田花灵不可摸", opDesc(op)),
+			PayloadJSON: operationPayload(op, args, nil, err)})
+		r.logOperation(ctx, op.Kind, args, map[string]any{"error": err.Error(), "stage": "friend_steal_elves_unavailable", "frdUid": op.TargetUID, "landId": op.TargetID})
+		return nil
+	}
 	if result.shopOfferBefore != nil {
 		payload, _ := json.Marshal(map[string]any{
 			"offer_before": result.shopOfferBefore, "request": args, "error": err.Error(),
@@ -694,12 +729,15 @@ func (r *Runner) handleRaceSyncFailure(ctx context.Context, result operationResu
 		r.state.MarkFmlRaceTaskPoolStale()
 	}
 	reason := "竞赛同步失败，稍后重试"
-	message := fmt.Sprintf("%s 暂缓: 同步失败，1 秒后重试", opDesc(op))
 	if isRaceTransientSessionError(op.Kind, err) {
 		reason = "竞赛会话需重新进入，稍后重试"
-		message = fmt.Sprintf("%s 暂缓: 竞赛会话需重新进入，1 秒后重试", opDesc(op))
 	}
-	payloadOp := r.cooldownSideOperation(op, result.finishedAt, err, reason, raceSyncRetryCooldown)
+	payloadOp := r.cooldownSideOperation(op, result.finishedAt, err, reason, 0)
+	wait := payloadOp.CooldownUntil.Sub(result.finishedAt)
+	message := fmt.Sprintf("%s 暂缓: %s，%d 秒后重试", opDesc(op), reason, int(wait.Seconds()))
+	if protected := r.restrictionError(); protected != nil {
+		message = fmt.Sprintf("%s 暂缓: %v；等待账号恢复核验", opDesc(op), protected)
+	}
 	r.emit(Event{
 		Kind:        "operation_deferred",
 		Category:    op.Category,
@@ -713,7 +751,7 @@ func (r *Runner) handleRaceSyncFailure(ctx context.Context, result operationResu
 	r.logOperation(ctx, op.Kind, args, map[string]any{
 		"error":             err.Error(),
 		"stage":             stage,
-		"retryAfterSeconds": int(raceSyncRetryCooldown.Seconds()),
+		"retryAfterSeconds": int(wait.Seconds()),
 	})
 	return nil
 }
@@ -771,6 +809,9 @@ func operationPayload(op *automation.PlannedOp, args any, raw json.RawMessage, e
 	}
 	if op.RaceTaskGuard != nil {
 		payload["raceTaskGuard"] = op.RaceTaskGuard
+	}
+	if op.CyclicNoteDrive != nil {
+		payload["cyclicNoteTaskDrive"] = op.CyclicNoteDrive
 	}
 	if op.RaceBatchID != 0 {
 		payload["raceBatchId"] = op.RaceBatchID

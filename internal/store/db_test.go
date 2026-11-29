@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,7 +105,25 @@ func TestOpenMigratesVersionThreeThroughRedeemSchema(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesVersionSixteenRefreshTokensToMobileSessions(t *testing.T) {
+func TestOpenReconcilesMobileAndUpstreamSchemaHistories(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		version     int
+		mobile      bool
+		freshColumn string
+	}{
+		{"shared v16", 16, false, "fresh_login_attempted"},
+		{"Android v17", 17, true, "fresh_login_attempted"},
+		{"upstream v20", 20, false, "fresh_login_attempts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testOpenReconcilesMobileAndUpstreamSchema(t, tc.version, tc.mobile, tc.freshColumn)
+		})
+	}
+}
+
+func testOpenReconcilesMobileAndUpstreamSchema(t *testing.T, versionBefore int, mobileBefore bool, freshColumn string) {
+	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "garden.db")
 	previous, err := sql.Open("sqlite", "file:"+path)
@@ -123,10 +142,29 @@ func TestOpenMigratesVersionSixteenRefreshTokensToMobileSessions(t *testing.T) {
 		`CREATE INDEX idx_refresh_user ON refresh_tokens(user_id)`,
 		`INSERT INTO users(id, username) VALUES (1, 'owner')`,
 		`INSERT INTO refresh_tokens(user_id, token_hash, expires_at) VALUES (1, 'legacy-hash', '2999-01-01 00:00:00')`,
-		`PRAGMA user_version = 16`,
+		fmt.Sprintf("CREATE TABLE account_request_safety (account_id INTEGER PRIMARY KEY, %s INTEGER NOT NULL DEFAULT 0)", freshColumn),
+		fmt.Sprintf("INSERT INTO account_request_safety(account_id, %s) VALUES (1, 1)", freshColumn),
+		fmt.Sprintf("PRAGMA user_version = %d", versionBefore),
 	} {
 		if _, err := previous.ExecContext(ctx, statement); err != nil {
 			_ = previous.Close()
+			t.Fatal(err)
+		}
+	}
+	if mobileBefore {
+		tx, err := previous.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := migrateMobileTokens(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO refresh_tokens(user_id, token_hash, expires_at, client_type, device_id)
+			VALUES (1, 'existing-mobile', '2999-01-01 00:00:00', 'mobile', 'existing-device')`); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -145,7 +183,7 @@ func TestOpenMigratesVersionSixteenRefreshTokensToMobileSessions(t *testing.T) {
 	for _, column := range []string{"client_type", "device_id", "device_name", "last_used_at", "created_at"} {
 		var name string
 		if err := db.QueryRowContext(ctx, `SELECT name FROM pragma_table_info('refresh_tokens') WHERE name = ?`, column).Scan(&name); err != nil {
-			t.Fatalf("refresh_tokens column %s after v17 migration: %v", column, err)
+			t.Fatalf("refresh_tokens column %s after migration: %v", column, err)
 		}
 	}
 	var clientType, deviceID string
@@ -159,11 +197,27 @@ func TestOpenMigratesVersionSixteenRefreshTokensToMobileSessions(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_refresh_mobile_device'`).Scan(&indexName); err != nil {
 		t.Fatalf("mobile device index: %v", err)
 	}
+	var attempts, tickets int
+	if err := db.QueryRowContext(ctx, `SELECT fresh_login_attempts FROM account_request_safety WHERE account_id = 1`).Scan(&attempts); err != nil || attempts != 1 {
+		t.Fatalf("preserved fresh login attempts=%d err=%v", attempts, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM account_speed_up_ticket_daily`).Scan(&tickets); err != nil {
+		t.Fatalf("speed-up reservations table: %v", err)
+	}
+	if mobileBefore {
+		if err := db.QueryRowContext(ctx, `SELECT device_id FROM refresh_tokens WHERE token_hash = 'existing-mobile' AND client_type = 'mobile'`).Scan(&deviceID); err != nil || deviceID != "existing-device" {
+			t.Fatalf("preserved mobile token device_id=%q err=%v", deviceID, err)
+		}
+	}
 	if err := db.SaveRefreshTokenSession(ctx, 1, "mobile-token", time.Now().Add(time.Hour), "mobile", "device", "Emulator"); err != nil {
 		t.Fatalf("mobile session insert after migration: %v", err)
 	}
 	sessions, err := db.ListMobileSessions(ctx, 1)
-	if err != nil || len(sessions) != 1 || sessions[0].DeviceID != "device" {
+	wantSessions := 1
+	if mobileBefore {
+		wantSessions++
+	}
+	if err != nil || len(sessions) != wantSessions {
 		t.Fatalf("mobile sessions after migration=%v err=%v", sessions, err)
 	}
 }
@@ -496,7 +550,10 @@ func TestAccountPasswordIsEncryptedAtRest(t *testing.T) {
 		t.Fatalf("credentials=(%q,%q), want game/secret-password", username, password)
 	}
 
-	if err := db.UpdateAccountCredentials(ctx, acc.ID, "game-refreshed", "refreshed-secret"); err != nil {
+	if err := db.UpdateAccountCredentials(ctx, acc.ID, "game-refreshed", "wrong-principal-secret"); !errors.Is(err, ErrAccountNotFound) {
+		t.Fatalf("reauthorization rebound principal: %v", err)
+	}
+	if err := db.UpdateAccountCredentials(ctx, acc.ID, "game", "refreshed-secret"); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT password_enc FROM accounts WHERE id = ?`, acc.ID).Scan(&stored); err != nil {
@@ -509,8 +566,8 @@ func TestAccountPasswordIsEncryptedAtRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if username != "game-refreshed" || password != "refreshed-secret" {
-		t.Fatalf("updated credentials=(%q,%q), want game-refreshed/refreshed-secret", username, password)
+	if username != "game" || password != "refreshed-secret" {
+		t.Fatalf("updated credentials=(%q,%q), want game/refreshed-secret", username, password)
 	}
 }
 

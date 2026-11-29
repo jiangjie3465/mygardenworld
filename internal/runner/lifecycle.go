@@ -69,26 +69,27 @@ func (r *Runner) start(ctx context.Context, activate bool) error {
 
 	r.installStateHandlers()
 	r.hydratePearlHireTicketUsage(ctx, time.Now())
+	r.hydrateSpeedUpTicketReservations(ctx, time.Now())
+	r.hydrateElvesAidHelpReservations(ctx, time.Now())
 	if err := r.loadAccountSafety(ctx); err != nil {
 		return fail(err)
 	}
-	r.mu.RLock()
-	source := r.startSource
-	r.mu.RUnlock()
-	if source.authorizesFreshRecovery() {
-		r.grantManualFreshLogin()
+	// Explicit login is synchronous and may try during automatic protection.
+	// Only the request context gets this one-shot permit, never the loops below.
+	manual := r.startSource == StartSourceControlPanel || r.startSource == StartSourceAlipayLogin
+	if manual {
+		ctx = r.manualRecoveryContext(ctx)
 	}
-	// Publish explicit activation before choosing a protected recovery route.
-	// Otherwise a paused account started after the deadline still has its old
-	// disabled policy here and incorrectly tries the cache before fresh auth.
-	// The background worker retains all cooldown, opt-in and durable budget gates.
-	if s, _ := r.accountSafetySnapshot(); s.RestrictionCode != 0 {
+	if s, _ := r.accountSafetySnapshot(); s.RestrictionCode != 0 && !manual {
 		r.emit(Event{Kind: "account_request_paused", Category: "account", Domain: "account.request", Action: "blocked",
 			Label: "账号请求保护", Message: r.restrictionError().Error(), Level: "warn"})
 		return finish(nil, username, password)
 	}
 	client, err := r.connectStoredOrFresh(ctx, username, password)
 	if err != nil {
+		if manual {
+			return fail(err)
+		}
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
 		}
@@ -111,9 +112,9 @@ func (r *Runner) start(ctx context.Context, activate bool) error {
 }
 
 // connectStoredOrFresh prefers encrypted session reuse for normal reconnects.
-// Explicitly opted-in 5000 recovery prefers one fresh authentication after the
-// first cooldown, subject to the durable allowance. It never deletes a usable
-// cache merely because 5000 occurred.
+// Automatic opted-in protected recovery selects fresh authentication; admission
+// enforces its durable budget and spacing. An explicit user login keeps the
+// cache-first route and may try once without those automatic admission limits.
 func (r *Runner) connectStoredOrFresh(ctx context.Context, username, password string) (*babigame.Client, error) {
 	ctx, release, gateErr := r.beginGameWork(ctx)
 	if gateErr != nil {
@@ -123,7 +124,18 @@ func (r *Runner) connectStoredOrFresh(ctx context.Context, username, password st
 	if !r.waitAccountRestriction(ctx) {
 		return nil, ctx.Err()
 	}
-	if r.freshRecoveryEligible(time.Now()) {
+	safety, _ := r.accountSafetySnapshot()
+	if safety.RestrictionCode != 0 {
+		if !r.Policy().GetAutomationEnabled() && !r.manualRecoveryAuthorized(ctx) {
+			return nil, &recoveryBlockedError{reason: "自动化已暂停，等待手动启动；未发送恢复请求，未延长服务端冷却"}
+		}
+		ctx = context.WithValue(ctx, recoveryAttemptKey{}, r)
+	}
+	identity, err := r.db.EnsureDeviceIdentity(ctx, r.account.UserID, r.account.Channel, r.account.Username)
+	if err != nil {
+		return nil, fmt.Errorf("load device identity: %w", err)
+	}
+	if r.prefersFreshRecovery() && !r.manualRecoveryAuthorized(ctx) {
 		return r.connectFresh(ctx, username, password)
 	}
 	blob, err := r.db.LoadSession(ctx, r.account.ID)
@@ -137,6 +149,9 @@ func (r *Runner) connectStoredOrFresh(ctx context.Context, username, password st
 		}
 	} else if len(blob) > 0 {
 		session, decodeErr := babigame.UnmarshalSessionJSON(blob, r.cfg)
+		if decodeErr == nil && session.DeviceID != identity.DeviceID {
+			decodeErr = errors.New("cached session does not match durable device identity")
+		}
 		if decodeErr == nil {
 			httpc := r.prepareHTTPClient(ctx, session.DeviceID, session.UUID, session.Session0)
 			session.Cfg = httpc.Cfg
@@ -152,9 +167,6 @@ func (r *Runner) connectStoredOrFresh(ctx context.Context, username, password st
 				return nil, resumeErr
 			}
 			decodeErr = resumeErr
-		}
-		if s, _ := r.accountSafetySnapshot(); s.RestrictionCode == 5000 {
-			return nil, fmt.Errorf("缓存会话不可用，5000 保护仍生效: %w", decodeErr)
 		}
 		r.log.Info("cached session rejected; using fresh login", "err", decodeErr)
 		if deleteErr := r.db.DeleteSession(ctx, r.account.ID); deleteErr != nil {
@@ -178,15 +190,13 @@ func (r *Runner) preserveCachedSession(ctx context.Context, err error, restoreRe
 	if s.RestrictionCode == 0 {
 		return false
 	}
-	if s.RestrictionCode == 5000 {
-		return true
-	}
-	if s.RestrictedUntilMS > time.Now().UnixMilli() || revision != restoreRevision {
+	if (s.RestrictedUntilMS > time.Now().UnixMilli() && !r.manualRecoveryAuthorized(ctx)) || revision != restoreRevision {
 		return true
 	}
 	var rejected *babigame.RPCServerError
-	return !errors.As(err, &rejected) || rejected == nil || rejected.Name != clientproto.RPCIndexReLogin ||
-		rejected.Envelope.ErrorCode() != 91102 || rejected.Envelope.IsSessionDisplaced()
+	return !errors.As(err, &rejected) || rejected == nil ||
+		(rejected.Name != clientproto.RPCIndexReLogin && rejected.Name != clientproto.RPCUsrLazySync && rejected.Name != clientproto.RPCReputationView) ||
+		!rejected.Envelope.IsSessionExpired() || rejected.Envelope.IsSessionDisplaced()
 }
 
 func (r *Runner) connectFresh(ctx context.Context, username, password string) (*babigame.Client, error) {
@@ -198,7 +208,6 @@ func (r *Runner) connectFresh(ctx context.Context, username, password string) (*
 	if !r.waitAccountRestriction(ctx) {
 		return nil, ctx.Err()
 	}
-	httpc := r.prepareHTTPClient(ctx, "", "", "")
 	// Every automatic fresh-authentication path shares the durable allowance;
 	// cache rejection/missing credentials must not bypass the opt-in or budget.
 	if err := r.reserveFreshRecovery(ctx, time.Now()); err != nil {
@@ -208,14 +217,22 @@ func (r *Runner) connectFresh(ctx context.Context, username, password string) (*
 	if err := r.checkFreshRecoveryAuthorization(ctx); err != nil {
 		return nil, err
 	}
-	if s, _ := r.accountSafetySnapshot(); s.RestrictionCode == 5000 {
-		r.emit(Event{Kind: "account_recovery_authentication", Category: "account", Domain: "account.request", Action: "authenticating",
-			Label: "账号恢复认证", Message: "5000 保护冷却已结束，按已启用设置或手动启动跳过旧会话，尝试本次唯一的新认证；额度已持久化，失败也不会重试新认证", Level: "warn"})
+	httpc, err := r.prepareFreshHTTPClient(ctx)
+	if err != nil {
+		return nil, err
 	}
-	var (
-		session *babigame.Session
-		err     error
-	)
+	if err := r.checkFreshRecoveryAuthorization(ctx); err != nil {
+		return nil, err
+	}
+	if s, _ := r.accountSafetySnapshot(); s.RestrictionCode != 0 {
+		mode := "保护冷却已结束，按已启用设置"
+		if r.manualRecoveryAuthorized(ctx) {
+			mode = "按本次手动登录授权立即尝试（不改变自动重登设置）"
+		}
+		r.emit(Event{Kind: "account_recovery_authentication", Category: "account", Domain: "account.request", Action: "authenticating",
+			Label: "账号恢复认证", Message: fmt.Sprintf("%d %s重新认证（已尝试 %d 次，自动上限 %d 次）；计数已持久化，业务核验通过后清零", s.RestrictionCode, mode, s.FreshLoginAttempts, r.Policy().GetBasic().GetServerErrorFreshLoginMaxAttempts()), Level: "warn"})
+	}
+	var session *babigame.Session
 	switch babigame.Channel(r.account.Channel) {
 	case babigame.ChannelIOS:
 		session, err = babigame.PerformLoginWithPassword(ctx, httpc, username, password, r.cfg.IsSimulator)
@@ -235,6 +252,15 @@ func (r *Runner) connectFresh(ctx context.Context, username, password string) (*
 		return nil, err
 	}
 	return r.connectSession(ctx, httpc, session, false)
+}
+
+func (r *Runner) prepareFreshHTTPClient(ctx context.Context) (*babigame.HTTPClient, error) {
+	identity, err := r.db.EnsureDeviceIdentity(ctx, r.account.UserID, r.account.Channel, r.account.Username)
+	if err != nil {
+		return nil, fmt.Errorf("load device identity: %w", err)
+	}
+	r.log.Info("using durable device identity", "source", identity.Source, "device_ref", identity.Summary())
+	return r.prepareHTTPClient(ctx, identity.DeviceID, "", ""), nil
 }
 
 func (r *Runner) prepareHTTPClient(ctx context.Context, deviceID, uuid, session0 string) *babigame.HTTPClient {
@@ -332,14 +358,15 @@ func (r *Runner) connectSession(ctx context.Context, httpc *babigame.HTTPClient,
 	// Do not install invalidation callbacks until a cached session has proved
 	// usable. Otherwise an expired cache could stop the runner before its fresh
 	// login fallback gets a chance to run.
-	r.attachClientHandlers(client)
 	if recovering {
 		if err := r.verifyRestrictionRecovery(ctx, client, session, safetyRevision, resume, v); err != nil {
 			r.observeRecoveryDisplacement(err)
-			r.deferRestrictionProbe(safetyRevision, err)
+			_ = client.Close()
 			return nil, err
 		}
 	}
+	r.attachClientHandlers(client)
+	r.setRecoveryWait("", time.Time{})
 	r.resetFreshSessionAutomationState()
 	r.mu.Lock()
 	r.session = session

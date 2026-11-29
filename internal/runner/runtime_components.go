@@ -23,6 +23,9 @@ type sessionRuntimeState struct {
 	sessionInvalidated       bool
 	sessionInvalidatedReason string
 	sessionAutoRelogin       bool
+	recoveryWake             chan struct{}
+	recoveryWaitReason       string
+	recoveryRetryAt          time.Time
 }
 
 type schedulerState struct {

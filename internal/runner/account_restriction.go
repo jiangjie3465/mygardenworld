@@ -3,9 +3,9 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/SilkageNet/mygardenworld/internal/babigame"
@@ -14,8 +14,9 @@ import (
 )
 
 // All game RPC paths, including heartbeat and executor-internal follow-up
-// reads, share this guard. Only post-wait login and revision-bound, non-spending
-// recovery probes can pass while protection is pending. HTTP login is gated too.
+// reads, share this guard. Only login and revision-bound, non-spending recovery
+// probes can pass while protection is pending. Automatic recovery waits for the
+// deadline; explicit login commands may try once early. HTTP login is gated too.
 func (r *Runner) beforeGameRPC(ctx context.Context, name string) (err error) {
 	guard, guardedHire := ctx.Value(pearlHireSendGuardKey{}).(func() error)
 	guardedHire = guardedHire && name == clientproto.RPCPearlPlaceHire.String()
@@ -30,10 +31,22 @@ func (r *Runner) beforeGameRPC(ctx context.Context, name string) (err error) {
 	if err := r.waitRaceTakeReady(ctx, name); err != nil {
 		return err
 	}
-	if err := r.pacer.wait(ctx, name, func() error { return r.checkGameRPCContext(ctx, name) }); err != nil {
+	guardRequest := func() error {
+		if err := r.checkGameRPCContext(ctx, name); err != nil {
+			return err
+		}
+		return r.validatePearlCollectBeforeSend(ctx, name)
+	}
+	if err := r.pacer.wait(ctx, name, guardRequest); err != nil {
 		return err
 	}
 	if err := r.validateActivitySyncBeforeSend(ctx, name); err != nil {
+		return err
+	}
+	if err := r.validateCyclicNoteDriveBeforeSend(ctx, name); err != nil {
+		return err
+	}
+	if err := r.validateRaceHeldBeforeSend(ctx, name); err != nil {
 		return err
 	}
 	if err := r.validateFmlMembershipBeforeSend(ctx, name); err != nil {
@@ -67,7 +80,11 @@ func (r *Runner) checkGameRPCContext(ctx context.Context, name string) error {
 	if s.RestrictionCode == 0 {
 		return nil
 	}
-	if time.Now().UnixMilli() >= s.RestrictedUntilMS {
+	manual := r.manualRecoveryAtRevision(ctx, revision)
+	if ctx.Value(recoveryAttemptKey{}) == r && !r.Policy().GetAutomationEnabled() && !manual {
+		return &recoveryBlockedError{reason: "自动化已暂停，取消尚未发送的恢复请求；未延长服务端冷却"}
+	}
+	if time.Now().UnixMilli() >= s.RestrictedUntilMS || manual {
 		if name == clientproto.RPCIndexLogin.String() || name == clientproto.RPCIndexReLogin.String() {
 			return nil
 		}
@@ -88,18 +105,21 @@ type serverFailure struct {
 	at  time.Time
 }
 
-// 5000 has no confirmed protocol meaning. Only a burst across different RPCs
-// opens account-wide protection: a single domain failure stays local. These
-// are client-side circuit-breaker thresholds, not server rate-limit claims.
+// Client c_msgCode groups 5000 with temporary role-data restrictions (97778),
+// but does not identify the trigger or a safe request rate. Only a burst across
+// different RPCs opens account-wide protection; a single domain failure stays
+// local. These are client-side thresholds, not server rate-limit claims.
 const serverFailureWindow = time.Minute
 const serverFailureThreshold = 3
 
 func (r *Runner) observeGameRPCAt(name string, d babigame.WSResponseD, now time.Time) {
 	code := d.ErrorCode()
+	r.safetyMu.Lock()
+	r.rpcObservations.record(name, code, d.IsError(), now)
 	if code != 5000 && code != 97777 && code != 97778 {
+		r.safetyMu.Unlock()
 		return
 	}
-	r.safetyMu.Lock()
 	if code == 5000 && r.safety.RestrictionCode == 0 {
 		kept := r.serverFailures[:0]
 		for _, failure := range r.serverFailures {
@@ -144,6 +164,7 @@ func (r *Runner) recordAccountRestrictionLocked(name string, d babigame.WSRespon
 		failureRPCs = append(failureRPCs, failure.rpc)
 	}
 	err := r.persistRestrictionLocked(next)
+	responses := r.rpcObservations.snapshot(now)
 	r.safetyMu.Unlock()
 	if !changed && err == nil {
 		return
@@ -151,12 +172,16 @@ func (r *Runner) recordAccountRestrictionLocked(name string, d babigame.WSRespon
 	payload, _ := json.Marshal(map[string]any{
 		"rpc": name, "server_code": next.RestrictionCode,
 		"restricted_until_ms": next.RestrictedUntilMS, "attempt": next.RestrictionAttempts,
-		"recent_failure_rpcs": failureRPCs,
+		"recent_failure_rpcs":  failureRPCs,
+		"recent_rpc_responses": responses,
 	})
 	message := fmt.Sprintf("%s 返回 %d，暂停该账号全部游戏请求；%s 后验证恢复。错误码不能单独证明封禁、挤号或安全频率阈值",
 		name, d.ErrorCode(), time.UnixMilli(next.RestrictedUntilMS).Local().Format("01/02 15:04:05"))
 	if next.RestrictionCode == 5000 {
 		message += "；短时间跨接口重复失败或恢复验证仍失败，已触发本地请求保护；保留自动化设置，不重放失败操作"
+		if previous.RestrictionCode == 0 && len(failureRPCs) > 0 {
+			message += "；本次触发前 60 秒失败顺序：" + strings.Join(failureRPCs, " → ") + "（最后一次失败不代表根因）"
+		}
 	}
 	if err != nil {
 		message += fmt.Sprintf("；保护状态保存失败，当前进程仍保持暂停: %v", err)
@@ -250,17 +275,17 @@ func (r *Runner) clearAccountRestriction(revision uint64) error {
 	}
 	next := r.safety
 	next.RestrictedUntilMS, next.RestrictionCode, next.RestrictionAttempts = 0, 0, 0
-	next.FreshLoginAttempted = false // Keep the cross-incident authentication rate limit.
+	next.FreshLoginAttempts = 0 // Keep the cross-incident authentication rate limit.
 	if err := r.persistRestrictionLocked(next); err != nil {
 		r.safetyMu.Unlock()
 		return fmt.Errorf("恢复状态保存失败，账号继续暂停: %w", err)
 	}
 	r.safety = next
 	r.serverFailures = nil
-	r.manualFreshLogin = false
+	r.pacer.startRecovery(time.Now())
 	r.safetyMu.Unlock()
 	r.emit(Event{Kind: "account_request_resumed", Category: "account", Domain: "account.request", Action: "resumed",
-		Label: "账号请求保护", Message: "冷却后状态验证成功，恢复账号游戏请求", Level: "info"})
+		Label: "账号请求保护", Message: "登录后状态验证成功，重新认证计数已清零，恢复账号游戏请求；前 5 分钟降速运行（普通请求至少间隔 5 秒、重复接口 30 秒、购买/雇佣 60 秒；更慢的原设置继续生效）", Level: "info"})
 	return nil
 }
 
@@ -288,32 +313,4 @@ func (r *Runner) recoverAccountRestriction(client *babigame.Client, now time.Tim
 		_ = client.Close()
 	}
 	return true
-}
-
-func (r *Runner) deferRestrictionProbe(revision uint64, probeErr error) {
-	r.safetyMu.Lock()
-	// A coded failure was already recorded by the response observer.
-	if r.safetyRevision != revision || r.safety.RestrictionCode == 0 {
-		r.safetyMu.Unlock()
-		return
-	}
-	// A positively expired cached token advances recovery backoff. Transport
-	// failures and arbitrary error text do not establish token expiry. Fresh
-	// authentication keeps its independent opt-in, cooldown and durable budget.
-	var rejected *babigame.RPCServerError
-	if r.safety.RestrictionCode == 5000 && errors.As(probeErr, &rejected) && rejected.Name == clientproto.RPCIndexReLogin &&
-		rejected.Envelope.ErrorCode() == 91102 && !rejected.Envelope.IsSessionDisplaced() {
-		r.safety.RestrictionAttempts = min(4, r.safety.RestrictionAttempts+1)
-	}
-	wait := restrictionBackoff(r.safety.RestrictionAttempts)
-	r.safety.RestrictedUntilMS = time.Now().Add(wait).UnixMilli()
-	r.safetyRevision++
-	err := r.persistRestrictionLocked(r.safety)
-	r.safetyMu.Unlock()
-	message := fmt.Sprintf("账号恢复验证未成功，继续暂停 %s: %v", wait, probeErr)
-	if err != nil {
-		message += fmt.Sprintf("；保存保护状态失败: %v", err)
-	}
-	r.emit(Event{Kind: "account_request_paused", Category: "account", Domain: "account.request", Action: "blocked",
-		Label: "账号请求保护", Message: message, Level: "warn"})
 }

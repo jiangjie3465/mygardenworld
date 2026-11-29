@@ -12,16 +12,12 @@ import (
 )
 
 type accountSafetyState struct {
-	safetyMu       sync.Mutex
-	safety         store.AccountRequestSafety
-	safetyLoaded   bool
-	safetyRevision uint64
-	serverFailures []serverFailure
-	// manualFreshLogin records an explicit user connect/enable command made
-	// during a 5000 incident. It stands in for the fresh-login opt-in for that
-	// incident only; cooldown, the per-incident attempt and the durable 30
-	// minute budget still apply.
-	manualFreshLogin bool
+	safetyMu        sync.Mutex
+	safety          store.AccountRequestSafety
+	safetyLoaded    bool
+	safetyRevision  uint64
+	serverFailures  []serverFailure
+	rpcObservations rpcObservationWindow
 }
 
 func (r *Runner) loadAccountSafety(ctx context.Context) error {
@@ -104,13 +100,20 @@ func accountRestrictionError(s store.AccountRequestSafety) error {
 	if s.RestrictionCode == 0 {
 		return nil
 	}
+	if time.Now().UnixMilli() >= s.RestrictedUntilMS {
+		return fmt.Errorf("账号请求保护（此前服务端 %d）：冷却已结束，等待恢复核验；尚未恢复业务请求", s.RestrictionCode)
+	}
 	return fmt.Errorf("账号请求已暂停（服务端 %d），%s 后验证恢复", s.RestrictionCode,
 		time.UnixMilli(s.RestrictedUntilMS).Local().Format("01/02 15:04:05"))
 }
 
 // Reconnect waits without HTTP login/config fetches. The existing cached
 // session is retained; a restriction is not evidence of an invalid token.
+// A revision-bound explicit user command may attempt login before this deadline.
 func (r *Runner) waitAccountRestriction(ctx context.Context) bool {
+	if r.manualRecoveryAuthorized(ctx) {
+		return ctx.Err() == nil
+	}
 	for {
 		s, _ := r.accountSafetySnapshot()
 		wait := time.Until(time.UnixMilli(s.RestrictedUntilMS))

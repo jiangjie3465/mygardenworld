@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -11,6 +12,46 @@ import (
 	"github.com/SilkageNet/mygardenworld/internal/policycfg"
 	"github.com/SilkageNet/mygardenworld/internal/store"
 )
+
+func TestPauseAutomationRecordsControlPanelIntent(t *testing.T) {
+	for _, disconnect := range []bool{false, true} {
+		t.Run(map[bool]string{false: "pause", true: "stop"}[disconnect], func(t *testing.T) {
+			m, r, client := startupCommitFixture(t)
+			m.runners[r.account.ID] = r
+			if err := r.enableAutomation(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.PauseAutomation(t.Context(), r.account.ID, disconnect); err != nil {
+				t.Fatal(err)
+			}
+			assertStartupIntent(t, r, false)
+			if client.Closed() != disconnect {
+				t.Fatal("pause changed the requested connection lifecycle")
+			}
+			var found bool
+			for _, event := range r.bus.recentEvents {
+				if event.Kind != "policy_changed" || event.Message == "自动化已启动" {
+					continue
+				}
+				var payload struct {
+					Enabled    bool        `json:"automation_enabled"`
+					Source     StartSource `json:"source"`
+					Disconnect bool        `json:"disconnect"`
+				}
+				if err := json.Unmarshal([]byte(event.PayloadJSON), &payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.Enabled || payload.Source != StartSourceControlPanel || payload.Disconnect != disconnect {
+					t.Fatalf("pause lost its source: %+v", event)
+				}
+				found = true
+			}
+			if !found {
+				t.Fatal("pause intent not logged")
+			}
+		})
+	}
+}
 
 func startupCommitFixture(t *testing.T) (*Manager, *Runner, *babigame.Client) {
 	t.Helper()
@@ -170,7 +211,7 @@ func TestManagerDoesNotRegisterUncommittedStartup(t *testing.T) {
 	if _, err := m.db.ExecContext(t.Context(), `CREATE TRIGGER reject_policy BEFORE UPDATE ON account_policies BEGIN SELECT RAISE(ABORT, 'fixture write failed'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.StartAutomation(t.Context(), r.account.ID, StartSourceControlPanel, true); err == nil {
+	if _, err := m.StartAutomation(t.Context(), r.account.ID, StartSourceAutomationEnable, true); err == nil {
 		t.Fatal("failed activation registered a recovery worker")
 	}
 	if m.Get(r.account.ID) != nil {
@@ -180,7 +221,7 @@ func TestManagerDoesNotRegisterUncommittedStartup(t *testing.T) {
 	if _, err := m.db.ExecContext(t.Context(), `DROP TRIGGER reject_policy`); err != nil {
 		t.Fatal(err)
 	}
-	started, err := m.StartAutomation(t.Context(), r.account.ID, StartSourceControlPanel, true)
+	started, err := m.StartAutomation(t.Context(), r.account.ID, StartSourceAutomationEnable, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +257,7 @@ func TestProtectedRestartCommitsActivationBeforeSelectingRecovery(t *testing.T) 
 				if err := m.db.SaveAccountRestriction(t.Context(), fixture.account.ID, safety); err != nil {
 					t.Fatal(err)
 				}
-				started, err := m.StartAutomation(t.Context(), fixture.account.ID, StartSourceControlPanel, true)
+				started, err := m.StartAutomation(t.Context(), fixture.account.ID, StartSourceAutomationEnable, true)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -226,61 +267,12 @@ func TestProtectedRestartCommitsActivationBeforeSelectingRecovery(t *testing.T) 
 				started.mu.RLock()
 				connected := started.client != nil
 				started.mu.RUnlock()
-				if connected || started.freshRecoveryEligible(time.Now()) != elapsed {
+				if connected || !started.prefersFreshRecovery() {
 					t.Fatal("protected start used a connection or selected recovery before activation")
 				}
 				stored, err := m.db.LoadAccountRequestSafety(t.Context(), fixture.account.ID)
 				if err != nil || stored != safety {
 					t.Fatal("restart reset protection or consumed authentication", stored, err)
-				}
-				if err := m.PauseAutomation(t.Context(), fixture.account.ID, true); err != nil {
-					t.Fatal(err)
-				}
-			})
-		})
-	}
-}
-
-// An expired server session during 5000 protection can only recover through
-// fresh authentication. With the opt-in switch off, an explicit connect/enable
-// command must authorize it for the current incident; background starts must not.
-func TestExplicitStartAuthorizesFreshRecoveryForCurrentIncident(t *testing.T) {
-	tests := []struct {
-		source StartSource
-		want   bool
-	}{
-		{StartSourceControlPanel, true},
-		{StartSourceAutomationEnable, true},
-		{StartSourceRedeemAutoConnect, false},
-		{StartSourceManualOperation, false},
-	}
-	for _, tt := range tests {
-		t.Run(string(tt.source), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				m, fixture, _ := startupCommitFixture(t)
-				p := fixture.Policy()
-				p.AutomationEnabled = false
-				p.Basic.ServerErrorFreshLoginEnabled = false
-				raw, err := policycfg.ToJSON(p)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := m.db.SavePolicyJSON(t.Context(), fixture.account.ID, raw); err != nil {
-					t.Fatal(err)
-				}
-				safety := store.AccountRequestSafety{RestrictionCode: 5000, RestrictionAttempts: 1, RestrictedUntilMS: time.Now().Add(-time.Minute).UnixMilli()}
-				if err := m.db.SaveAccountRestriction(t.Context(), fixture.account.ID, safety); err != nil {
-					t.Fatal(err)
-				}
-				started, err := m.StartAutomation(t.Context(), fixture.account.ID, tt.source, true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got := started.freshRecoveryEligible(time.Now()); got != tt.want {
-					t.Fatalf("fresh recovery eligible=%v, want %v", got, tt.want)
-				}
-				if got := started.checkFreshRecoveryAuthorization(t.Context()) == nil; got != tt.want {
-					t.Fatalf("authorization=%v, want %v", got, tt.want)
 				}
 				if err := m.PauseAutomation(t.Context(), fixture.account.ID, true); err != nil {
 					t.Fatal(err)

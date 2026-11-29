@@ -103,8 +103,12 @@ fun BasicTab(workspace: WorkspaceUiState, catalog: Catalog, onRedeemFilter: (Acc
                 if (pearl != null) {
                     Badge("雇佣券 ${Format.count(pearl.ticketCount)}")
                     Badge(if (pearl.dailyTicketLimit > 0) "今日 ${pearl.ticketUsedToday}/${pearl.dailyTicketLimit}" else "今日 ${pearl.ticketUsedToday}（不限）", BadgeTone.SECONDARY)
+                    if (pearl.sessionLocked) Badge("雇佣已保护暂停", BadgeTone.DANGER)
                 }
             }) {
+                if (pearl?.sessionLocked == true) {
+                    Text(pearl.sessionLockReason.ifBlank { "自动雇佣已暂停，其他账号操作仍可执行。" }, style = MaterialTheme.typography.bodySmall)
+                }
                 if (pearl == null || pearl.slotsCount == 0) EmptyState("暂无劳工槽位快照", "登录并完成珍珠状态同步后显示")
                 else pearl.slotsList.forEach { slot ->
                     val occupied = slot.laborUid > 0

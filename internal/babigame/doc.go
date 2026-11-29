@@ -23,6 +23,14 @@
 // Unknown business refusals, including the observed 902054, also stop automatic
 // authentication retries without claiming an unobserved risk/ban meaning.
 //
+// The authorized 187 SDK reads deviceId from its platform app info, with a
+// browser fallback to localStorage["MO.__deviceId"]. Device identity must not
+// be confused with launch UUIDs or authentication sessions. The daemon owns a
+// durable owner/channel/account identity outside cached Sessions and supplies
+// it to NewHTTPClient for password, QR and recovery login. Existing channel
+// device templates are not randomized; stable identity is not evidence that
+// server risk restrictions have been removed or that more accounts are safe.
+//
 // The authorized 187 mini-game and 450.0.15 web SDK add session1Cipher support:
 // game/login uses mdSession1 from SDK options when enabled and present, or a
 // local "s1" + 17 random characters + millisecond timestamp otherwise. This is
@@ -30,11 +38,17 @@
 // common session1/uuid/lang/appInfo filter after building their signed payload.
 // Native startup must consume the UUID in queryPackageConfig's launch URL and
 // the subsequent queryInitParams response before password authentication.
-// Alipay instead calls /pack/init/packageName/cn.hysj.zfb.minigame with the
-// observed executable version 450.0.15, then consumes userParams for UUID,
-// session options and YXT channel routing before exchanging the web grant.
+// Alipay first reads queryPcGameInfo's official pkgUrl and its ZIP Manifest.xml
+// (uid 2021004163668677, appVersion), then calls
+// /pack/init/packageName/cn.hysj.zfb.minigame with that executable version.
+// Only the bounded manifest is read; package code is never executed/extracted.
+// userParams supplies UUID, session options and YXT channel routing before the
+// auth-code exchange. Missing metadata stops login rather than guessing a version.
 // A same-input comparison on 2026-09-23 routed 412.0.4 to aud-zfb and 450.0.15
-// to prod. The returned SDK entry gameVersion (2.2.209) must not overwrite
+// to prod. On 2026-10-30 the official package manifest identified 490.0.5;
+// same-input initialization routed 450.0.15 to aud-zfb and 490.0.5 to prod.
+// Production and channel scope remain mandatory. The SDK entry gameVersion
+// (2.2.209) must not overwrite
 // the executable version sent in appInfo or GW/GS login requests.
 // Read-only observations on 2026-09-23 found session1Cipher=1 with no mdSession1
 // in the iOS init response; random UUIDs were rejected with "params is null".
@@ -79,8 +93,8 @@
 //	119        | High-freq task counters          | Most RPCs
 //	124        | Daily summary / popup rewards    | harvest, orders
 //	130        | Cultivation & art rewards        | cultivate.recv
-//	131        | Observed high-frequency delta     | land, task, pass, random-event RPCs
-//	132        | Observed order/pass delta          | orderFlower, flowerElvesPass
+//	131        | Land, task and flower-pass delta   | land, task, flowerPass.*, random-event RPCs
+//	132        | Order, flower-elf and pass delta   | orderFlower, flowerElves.*, flowerElvesAid.*, flowerElvesPass.*
 //	140        | Stateful anti-fraud daily reward   | signType.enter/sign/recv
 //	148        | Observed broad activity delta      | Most reward/activity RPCs
 //	165        | Celebrity state (legacy)          | older celebrity responses
@@ -155,6 +169,10 @@
 // labor state, policy, slots and tickets after request pacing; candidate level
 // and labor evidence must both be younger than 30 seconds. A local pre-send
 // veto does not lock the session, while an ambiguous sent hire still does.
+// Observed pearlPlace.hire rejection code "pearl_tips4" means the candidate
+// was hired by someone else. With no contradictory payload/ticket decrement,
+// cool only that UID and invalidate its profile/protection cache; never replay
+// the hire. Unknown server errors and transport timeouts still lock hiring.
 // A contested UID is cooled for 60 seconds. `pearlPlace.hire` must carry the exact observed
 // item 1003 x1 cost gate. Only this RPC inspects namespace `3.0` as the
 // client-side `$ext.iv`: exact zero is safe; nonzero makes the official client
@@ -163,6 +181,13 @@
 // ticket, so automation records any exact one-ticket decrease and skips only
 // that UID for the current session. Malformed-present data or an otherwise
 // ambiguous result locks automatic hiring for the rest of the session.
+//
+// Automatic recvOneKey requires its own collect_enabled policy; enabling hire,
+// free rewards, draw or protection does not authorize production collection.
+// The account pacer spaces collection attempts by collect_interval_seconds
+// (default 300, range 60..3600), including failed attempts. Ordinary reconnects
+// preserve this in-memory spacing; daemon restarts do not persist pacing.
+// These local intervals are not observed server-side safety guarantees.
 //
 // # Friend Flower Pick State (Namespaces 24, 110, 111)
 //
@@ -258,6 +283,12 @@
 // or locked vase targets are unsafe to take; a held task with such a target
 // cannot be completed by automation.
 //
+// Mini 187 FmlRaceUsrRcdCtrl/FmlRaceUsrInfoCtrl.getTaskData filters expired
+// takeTaskData by expireTime even when the server retains that record. A held
+// record in 25.110/134 is therefore not by itself an active task. Pool ownership
+// still requires a fresh getTaskList before taking another task; expiration
+// does not authorize clearing another holder's UID or deleting an occupied row.
+//
 // IFmlRaceTask fields 14/15 are isUpgrade/upgradeUid. Mini 176's race UI uses
 // field 14 for the upgrade badge and field 15 to look up the upgrading member.
 // It does not establish that an upgraded row with a zero/missing upgradeUid
@@ -272,7 +303,10 @@
 // automatically retried within the same runner session.
 //
 // Error 5000 has been observed across harvest, orders, pearl rewards and
-// health-score reads in user logs, but its server-side meaning is unconfirmed.
+// health-score reads. The bundled client c_msgCode maps 5000 to dialog type
+// 97778; both texts describe unavailable role data, possibly related to
+// third-party tools, and ask the player to retry later. This is evidence of a
+// temporary restriction, not proof of its trigger, a ban or a safe request rate.
 // Repeated cross-RPC failures are handled by runner account request protection;
 // the protocol layer must not classify 5000 alone as displacement or expiry.
 //
@@ -285,14 +319,21 @@
 // args[0] as a date; c_msgCode describes temporarily unavailable role data and
 // asks the player to retry after that time. Neither artifact establishes a
 // safe deletion frequency. The runner pauses all account RPCs on either code,
-// preserves that pause across restarts, and validates a cached-session login
-// after the deadline before replanning from its full state baseline.
+// preserves that pause across restarts, and validates login plus business reads
+// after the deadline before replanning from its full state baseline. Optional
+// fresh channel authentication replaces cache reuse for protected recovery;
+// its bounded, durable attempt counter resets only after verified recovery.
 // Mini's c_msgCode 91102 explicitly means the login has expired; CnnMgr stops
 // and requests reloadGame on acknowledgement. If a post-deadline index.reLogin
 // returns 91102, the runner discards that rejected cache and falls back to the
 // channel login flow. It keeps the restriction until the new baseline succeeds;
 // transport failures, unknown codes and new restrictions do not trigger this
 // fallback during recovery.
+// Local recovery admission (paused automation, missing authentication opt-in,
+// or exhausted automatic login allowance) is not a server response and never
+// extends this deadline. It waits for settings or explicit user login. A manual
+// Connect can authorize one fresh authentication without enabling automatic
+// relogin; it still honors the server deadline and durable login spacing.
 // Message envelopes may be bare numeric codes (m:91102) or objects with a
 // numeric code. Both feed the same safety classifier; unstructured error text
 // is not parsed as an authentication or request-protection code.
@@ -475,7 +516,7 @@
 //	frdExt.buyStealCnt   {frdUid,buyCnt:1}        → {7,24,...}       costs c_frd.$pickAddCost item 1305
 //	frdSteal.enterFrdSteal {point:[22,deviceFingerprint]} → {111,...}
 //	frdHome.getFrdHomeInfo {frdUid}              → {133,...}
-//	frdSteal.steal      {frdUid,landId,stealElves:0} → {7,111,...}
+//	frdSteal.steal      {frdUid,landId,stealElves:0|1} → {7,111,...}; 1 requests an elf, but confirm the elf counter/UID/inventory delta
 //	pearl.getHireStateByUids {uids:[uid]}          → {115.5}
 //	pearl.getRecommendList {}                      → {115.5,115.6}
 //	pearlPlace.hire      {placeId,dstUid}           → {7,115,...}

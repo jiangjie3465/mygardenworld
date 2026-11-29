@@ -120,7 +120,10 @@ func runPearlHire(ctx context.Context, rt operationRuntime, op *automation.Plann
 	}
 	exec := pearlHireExecution{
 		preflight: func(at time.Time) (state.PearlHireAttemptSnapshot, error) {
-			policy := rt.runner.Policy().GetBasic().GetPearl()
+			policy, err := automation.CyclicNotePearlPolicy(rt.runner.state, rt.runner.Policy(), op, at)
+			if err != nil {
+				return state.PearlHireAttemptSnapshot{}, err
+			}
 			if err := automation.ValidateSafePearlHire(rt.runner.state, policy, op, at); err != nil {
 				return state.PearlHireAttemptSnapshot{}, err
 			}
@@ -133,9 +136,13 @@ func runPearlHire(ctx context.Context, rt operationRuntime, op *automation.Plann
 		hire: func(ctx context.Context, request clientproto.PearlPlaceHireRequest) (json.RawMessage, error) {
 			return checkedStateDelta(rt.rpc.PearlPlace().Hire(ctx, request, babigame.WithPayloadApply(false)))
 		},
-		apply:         rt.runner.state.ApplyV,
-		outcome:       rt.runner.state.PearlHireAttemptApplied,
-		ticketSpent:   rt.runner.state.PearlHireTicketDecreased,
+		apply:       rt.runner.state.ApplyV,
+		outcome:     rt.runner.state.PearlHireAttemptApplied,
+		ticketSpent: rt.runner.state.PearlHireTicketDecreased,
+		rejectionUnchanged: func(before state.PearlHireAttemptSnapshot) bool {
+			after, ok := rt.runner.state.PearlHireAttemptSnapshot(before.PlaceID, before.TargetUID, time.Now())
+			return ok && after.TicketCount == before.TicketCount && after.PreviousPlaceUTimeMs == before.PreviousPlaceUTimeMs
+		},
 		markFailed:    rt.runner.state.MarkPearlHireFailed,
 		skipCandidate: rt.runner.state.SkipPearlHireCandidate,
 		noteUsed:      rt.runner.notePearlHireTicketUsed,
@@ -152,7 +159,11 @@ func runPearlHire(ctx context.Context, rt operationRuntime, op *automation.Plann
 // these two bounded reads with the mutation avoids restarting discovery each
 // time a separate scheduled step exhausts the 30-second spend-time window.
 func preparePearlHireCandidate(ctx context.Context, rt operationRuntime, op *automation.PlannedOp) error {
-	if err := automation.ValidatePearlHireCandidate(rt.runner.state, rt.runner.Policy().GetBasic().GetPearl(), op, time.Now()); err != nil {
+	policy, err := automation.CyclicNotePearlPolicy(rt.runner.state, rt.runner.Policy(), op, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := automation.ValidatePearlHireCandidate(rt.runner.state, policy, op, time.Now()); err != nil {
 		return err
 	}
 	if automation.PearlHireCandidateFresh(rt.runner.state, op.TargetUID, time.Now()) {
@@ -177,6 +188,26 @@ type pearlHireNotSentError struct{ err error }
 func (e *pearlHireNotSentError) Error() string { return "珍珠雇佣未发送: " + e.err.Error() }
 func (e *pearlHireNotSentError) Unwrap() error { return e.err }
 
+// Only the observed, typed rejection is candidate-scoped. Unknown errors,
+// contradictory payloads and transport failures remain ambiguous paid writes.
+type pearlHireCandidateTakenError struct{ cause error }
+
+func (e *pearlHireCandidateTakenError) Error() string {
+	return "候选已被其他人雇佣，冷却该候选 60 秒并继续筛选其他人"
+}
+func (e *pearlHireCandidateTakenError) Unwrap() error { return e.cause }
+
+func pearlHireCandidateTaken(err error) bool {
+	var serverErr *babigame.RPCServerError
+	if !errors.As(err, &serverErr) || serverErr == nil || serverErr.Name != clientproto.RPCPearlPlaceHire || babigame.HasPayload(serverErr.Envelope.V) {
+		return false
+	}
+	var message struct {
+		Code string `json:"code"`
+	}
+	return json.Unmarshal(serverErr.Envelope.M, &message) == nil && message.Code == "pearl_tips4"
+}
+
 func executePearlHire(ctx context.Context, req clientproto.PearlPlaceHireRequest, exec pearlHireExecution) (json.RawMessage, error) {
 	if exec.preflight == nil || exec.hire == nil || exec.outcome == nil || exec.markFailed == nil || exec.skipCandidate == nil || exec.lockSession == nil {
 		return nil, fmt.Errorf("pearl hire execution is incomplete")
@@ -200,6 +231,10 @@ func executePearlHire(ctx context.Context, req clientproto.PearlPlaceHireRequest
 		var notSent *pearlHireNotSentError
 		if errors.As(err, &notSent) {
 			return nil, err
+		}
+		if pearlHireCandidateTaken(err) && !babigame.HasPayload(raw) && exec.rejectionUnchanged != nil && exec.rejectionUnchanged(snapshot) {
+			exec.markFailed(snapshot.TargetUID, clock())
+			return nil, &pearlHireCandidateTakenError{cause: err}
 		}
 		exec.lockSession("珍珠雇佣请求结果不明确，当前会话已锁定以避免重复扣券")
 		exec.markFailed(snapshot.TargetUID, clock())
@@ -313,6 +348,28 @@ func runPearlRecvOneKey(ctx context.Context, rt operationRuntime, op *automation
 		claimed: rt.runner.state.PearlClaimApplied,
 	}
 	return executePearlRecvOneKey(ctx, req, exec)
+}
+
+type pearlCollectDeferredError struct{ reason string }
+
+func (e *pearlCollectDeferredError) Error() string { return e.reason }
+
+// Recheck after account pacing, so disabling collection or a changed mature
+// slot cancels queued automatic collection without changing other pearl work.
+func (r *Runner) validatePearlCollectBeforeSend(ctx context.Context, name string) error {
+	if name != clientproto.RPCPearlPlaceRecvOneKey.String() {
+		return nil
+	}
+	if scheduled, _ := ctx.Value(scheduledOperationKey{}).(bool); scheduled {
+		p := r.Policy()
+		if !p.GetAutomationEnabled() || !p.GetBasic().GetPearl().GetCollectEnabled() {
+			return &pearlCollectDeferredError{reason: "自动化或自动收取珍珠产出已关闭，取消尚未发送的收取"}
+		}
+	}
+	if r.state == nil || len(r.state.ReadyPearlPlaceIDsAt(time.Now())) == 0 {
+		return &pearlCollectDeferredError{reason: "珍珠产出状态已变化，当前没有可收取产出"}
+	}
+	return nil
 }
 
 func executePearlRecvOneKey(ctx context.Context, req clientproto.PearlPlaceRecvOneKeyRequest, exec pearlRecvOneKeyExecution) (json.RawMessage, error) {

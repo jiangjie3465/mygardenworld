@@ -241,6 +241,9 @@ func (l *InventoryLedger) AllocatedItems() map[int32]int32 {
 // executable and supported by their operation registry.
 type PlannedOp struct {
 	OperationID string
+	// CyclicNoteDrive authorizes this exact task-scoped business operation.
+	// It is local execution metadata, never a game RPC argument or saved policy.
+	CyclicNoteDrive *CyclicNoteTaskDrive
 	// CooldownKey optionally groups multiple concrete targets into one
 	// runner-local retry scope. It is intentionally not exposed in protobuf.
 	CooldownKey string
@@ -288,7 +291,10 @@ type PlannedOp struct {
 	// upgrade or automatic deletion. The runner refreshes the authoritative pool and
 	// revalidates this guard immediately before sending the mutating RPC.
 	RaceTaskGuard *RaceTaskMutationGuard
-	RaceBatchID   int64
+	// RaceHoldTaskMsID fences work planned under a live held task. It is
+	// rechecked after pacing; it never authorizes an operation on its own.
+	RaceHoldTaskMsID int64
+	RaceBatchID      int64
 }
 
 // RaceTaskMutationGuard is runner-only decision evidence for a guild-race

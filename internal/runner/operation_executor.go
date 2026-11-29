@@ -64,16 +64,17 @@ type pearlRecvOneKeyExecution struct {
 }
 
 type pearlHireExecution struct {
-	preflight     func(time.Time) (state.PearlHireAttemptSnapshot, error)
-	hire          func(context.Context, clientproto.PearlPlaceHireRequest) (json.RawMessage, error)
-	apply         func(json.RawMessage)
-	outcome       func(state.PearlHireAttemptSnapshot) (bool, int32, bool)
-	ticketSpent   func(state.PearlHireAttemptSnapshot) bool
-	markFailed    func(int64, time.Time)
-	skipCandidate func(int64)
-	noteUsed      func(context.Context, time.Time)
-	lockSession   func(string)
-	now           func() time.Time
+	preflight          func(time.Time) (state.PearlHireAttemptSnapshot, error)
+	hire               func(context.Context, clientproto.PearlPlaceHireRequest) (json.RawMessage, error)
+	apply              func(json.RawMessage)
+	outcome            func(state.PearlHireAttemptSnapshot) (bool, int32, bool)
+	ticketSpent        func(state.PearlHireAttemptSnapshot) bool
+	rejectionUnchanged func(state.PearlHireAttemptSnapshot) bool
+	markFailed         func(int64, time.Time)
+	skipCandidate      func(int64)
+	noteUsed           func(context.Context, time.Time)
+	lockSession        func(string)
+	now                func() time.Time
 }
 
 type zooRecvSouvenirRewardExecution struct {
@@ -138,6 +139,12 @@ func (r *Runner) executePlannedOp(ctx context.Context, client *babigame.Client, 
 	if op == nil {
 		return nil, fmt.Errorf("nil planned operation")
 	}
+	if op.RaceHoldTaskMsID != 0 {
+		ctx = context.WithValue(ctx, raceHeldOperationKey{}, op)
+	}
+	if op.CyclicNoteDrive != nil {
+		ctx = context.WithValue(ctx, cyclicNoteDriveContextKey{}, op)
+	}
 	spec, ok := operationSpecFor(op.Kind)
 	if !ok {
 		return nil, fmt.Errorf("unsupported planned operation %s", op.Kind)
@@ -155,6 +162,16 @@ func (r *Runner) executePlannedOp(ctx context.Context, client *babigame.Client, 
 		babigame.WithApplyV(r.state.ApplyV),
 	)
 	rt := operationRuntime{runner: r, rpc: clientrpc.NewClient(rawRPC)}
+	if op.Kind == clientproto.RPCUsrLandSpeedUpBatch.String() {
+		if err := r.reserveSpeedUpTickets(ctx, time.Now(), int32(len(op.LandIDs))); err != nil {
+			return nil, err
+		}
+	}
+	if op.Kind == clientproto.RPCFlowerElvesAidHelpFrd.String() {
+		if err := r.reserveElvesAidHelp(ctx, time.Now(), op.TargetUID); err != nil {
+			return nil, err
+		}
+	}
 	return spec.run(ctx, rt, op)
 }
 

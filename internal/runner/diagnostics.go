@@ -14,6 +14,8 @@ type Diagnostics struct {
 	LastOperationErrorAt      time.Time
 	NextDecisionAt            time.Time
 	SessionInvalidatedReason  string
+	RequestsPaused            bool
+	RequestRetryAtMS          int64
 	BlockedReasons            []string
 	UnknownRPCCount           int32
 	UnknownNamespaceCount     int32
@@ -46,6 +48,7 @@ func (r *Runner) Diagnostics(now time.Time) Diagnostics {
 	}
 	sessionInvalidated := r.sessionInvalidated
 	connected := r.client != nil && !r.client.Closed()
+	recoveryReason, recoveryAt := r.recoveryWaitReason, r.recoveryRetryAt
 	r.mu.RUnlock()
 
 	if sessionInvalidated {
@@ -57,12 +60,21 @@ func (r *Runner) Diagnostics(now time.Time) Diagnostics {
 	out.UnknownNamespaceCount = r.state.UnknownNamespaceCount()
 	out.ObservedNamespaces = r.state.ObservedNamespaces()
 	out.OperationCooldowns = r.operationCooldownSnapshots(now)
-	if err := r.restrictionError(); err != nil {
-		out.BlockedReasons = append(out.BlockedReasons, err.Error())
-		s, _ := r.accountSafetySnapshot()
+	s, _ := r.accountSafetySnapshot()
+	if err := accountRestrictionError(s); err != nil {
+		reason := err.Error()
+		until := time.UnixMilli(s.RestrictedUntilMS)
+		if !until.After(now) && recoveryReason != "" {
+			reason, until = recoveryReason, recoveryAt
+		}
+		out.BlockedReasons = append(out.BlockedReasons, reason)
+		out.RequestsPaused = true
+		if !until.IsZero() {
+			out.RequestRetryAtMS = until.UnixMilli()
+		}
 		out.OperationCooldowns = append(out.OperationCooldowns, OperationCooldownSnapshot{
 			OperationID: "account.request", Category: "account", Domain: "account.request",
-			Reason: err.Error(), Until: time.UnixMilli(s.RestrictedUntilMS), FailureCount: int32(s.RestrictionAttempts),
+			Reason: reason, Until: until, FailureCount: int32(s.RestrictionAttempts),
 		})
 	}
 	if wait := r.raceDeleteWait(now); wait > 0 {

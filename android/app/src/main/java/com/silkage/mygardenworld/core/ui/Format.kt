@@ -123,8 +123,11 @@ object Format {
         if (status == null) return emptyList()
         val d = status.diagnostics
         val issues = LinkedHashSet<String>()
-        listOf(status.lastError, d.lastOperationError, d.sessionInvalidatedReason).forEach { if (it.isNotBlank()) issues += it.trim() }
+        if (d.sessionInvalidatedReason.isNotBlank()) issues += d.sessionInvalidatedReason.trim()
+        if (d.requestsPaused) d.blockedReasonsList.forEach { if (it.isNotBlank()) issues += it.trim() }
+        listOf(status.lastError, d.lastOperationError).forEach { if (it.isNotBlank()) issues += it.trim() }
         d.blockedReasonsList.forEach { if (it.isNotBlank()) issues += it.trim() }
+        if (d.requestsPaused && issues.isEmpty()) issues += "账号游戏请求已暂停。"
         if (status.health == AccountHealth.ACCOUNT_HEALTH_BLOCKED && issues.isEmpty()) issues += "账号处于异常状态，但后端未返回具体原因。"
         return issues.toList()
     }

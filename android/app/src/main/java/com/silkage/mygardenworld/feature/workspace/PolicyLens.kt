@@ -1,6 +1,8 @@
 package com.silkage.mygardenworld.feature.workspace
 
 import com.mygardenworld.v1.BasicPolicy
+import com.mygardenworld.v1.ElvesPlantPolicy
+import com.mygardenworld.v1.FlowerElvesPolicy
 import com.mygardenworld.v1.BasicTaskPolicy
 import com.mygardenworld.v1.BenefitPolicy
 import com.mygardenworld.v1.CultivatePolicy
@@ -54,6 +56,8 @@ object PolicyLens {
     inline fun Policy.planting(block: PlantingPolicy.Builder.() -> Unit): Policy = plant { setPlanting(planting.toBuilder().apply(block)) }
     inline fun Policy.cultivate(block: CultivatePolicy.Builder.() -> Unit): Policy = plant { setCultivate(cultivate.toBuilder().apply(block)) }
     inline fun Policy.friendSteal(block: FriendStealPolicy.Builder.() -> Unit): Policy = plant { setFriendSteal(friendSteal.toBuilder().apply(block)) }
+    inline fun Policy.elves(block: FlowerElvesPolicy.Builder.() -> Unit): Policy = plant { setElves(elves.toBuilder().apply(block)) }
+    inline fun Policy.elvesPlant(block: ElvesPlantPolicy.Builder.() -> Unit): Policy = plant { setElvesPlant(elvesPlant.toBuilder().apply(block)) }
 
     inline fun Policy.customer(block: CustomerOrderPolicy.Builder.() -> Unit): Policy = order { setCustomer(customer.toBuilder().apply(block)) }
     inline fun Policy.resident(block: ResidentOrderPolicy.Builder.() -> Unit): Policy = order { setResident(resident.toBuilder().apply(block)) }

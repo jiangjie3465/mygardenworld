@@ -11,12 +11,28 @@ import (
 	"github.com/SilkageNet/mygardenworld/internal/state"
 )
 
+func isFriendStealElvesUnavailableError(op *automation.PlannedOp, err error) bool {
+	if op == nil || err == nil || op.Kind != clientproto.RPCFrdStealSteal.String() || op.Action != "steal_elves" {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "花灵已被他人摘取") ||
+		strings.Contains(message, "已摘取过该鲜花") ||
+		strings.Contains(message, "当前土地状态发生变动")
+}
+
 func (r *Runner) nextRunnableOperation(policy *pb.Policy, now time.Time) *automation.PlannedOp {
 	if policy == nil || !policy.GetAutomationEnabled() {
 		r.resetSideLaneFairness()
 		return nil
 	}
 	candidates := automation.PlanOperations(r.state, policy, now)
+	for i := range candidates {
+		if err := r.validateCyclicNoteDrive(&candidates[i], now); err != nil {
+			candidates[i].Executable = false
+			candidates[i].BlockedReasons = append(candidates[i].BlockedReasons, err.Error())
+		}
+	}
 	selected := r.selectRunnableOperation(candidates, now)
 	r.emitSchedulerWaitDiagnostic(candidates, selected, now)
 	return selected
@@ -33,6 +49,12 @@ func runnablePlannedOp(op automation.PlannedOp) bool {
 func (r *Runner) checkOperationResources(op *automation.PlannedOp, now time.Time) error {
 	if op == nil {
 		return nil
+	}
+	if err := r.validateCyclicNoteDrive(op, now); err != nil {
+		return err
+	}
+	if err := automation.ValidateRaceHeldOperation(r.state, op, now); err != nil {
+		return err
 	}
 	if op.Kind == clientproto.RPCOrderCustomerFinishOrder.String() || op.Kind == clientproto.RPCOrderCustomerRejectOrder.String() ||
 		(op.Kind == clientproto.RPCFlowerArtMakeFlowerArt.String() && op.GoalID == automation.GoalCustomerOrder) {
@@ -76,6 +98,12 @@ func (r *Runner) checkOperationResources(op *automation.PlannedOp, now time.Time
 			return fmt.Errorf("%s: 公会建设 shareId=%d", automation.SDKAdUnsupportedReason, option.ShareID)
 		}
 	case clientproto.RPCFrdStealSteal.String(), clientproto.RPCFrdExtBuyStealCnt.String():
+		if op.Action == "steal_elves" || op.FeatureID == "plant.friend_steal_elves" {
+			if err := automation.ValidateFriendStealElvesMutation(r.state, r.Policy().GetPlant(), op, now); err != nil {
+				return err
+			}
+			break
+		}
 		if err := automation.ValidateFriendTouchMutation(r.state, r.Policy().GetPlant().GetFriendSteal(), op, now); err != nil {
 			return err
 		}

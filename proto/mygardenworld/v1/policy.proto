@@ -63,10 +63,14 @@ message BasicPolicy {
   // ONLINE_ONLY never creates a session; pending codes wait until the account
   // is already online for another reason.
   RedeemConnectMode redeem_connect_mode = 17;
-  // Opt-in: after the first 5000 protection cooldown, prefer one fresh
-  // authentication instead of cached recovery (rate-limited across incidents).
+  // Opt-in: after 5000/97777/97778 protection cooldown, use fresh channel
+  // authentication on each recovery attempt instead of cached sessions.
   // May displace a mobile client; independent of displaced-session relogin.
   bool server_error_fresh_login_enabled = 18;
+  // Maximum attempts per unresolved incident, including failed authentication
+  // and business verification. Default 3, range 1..10. Verified recovery resets
+  // the durable counter; restart does not. Attempts remain spaced by 30 minutes.
+  int32 server_error_fresh_login_max_attempts = 19;
 }
 
 message ReputationPolicy {
@@ -106,6 +110,12 @@ message PearlPolicy {
   int64 max_spend_diamond = 8;
   // Max hire tickets (item 1003) spent since 00:00 Asia/Shanghai. 0 means unlimited.
   int32 daily_hire_ticket_limit = 9;
+  // Explicit opt-in for collecting laborer production; independent of hiring,
+  // daily free rewards, drawing pearls and protection. Defaults to false.
+  bool collect_enabled = 10;
+  // Local minimum between collection attempts. 0 uses 300; bounded to
+  // 60..3600 seconds. This is not an observed server-side safety threshold.
+  int32 collect_interval_seconds = 11;
 }
 
 message ShopPolicy {
@@ -144,6 +154,24 @@ message PlantPolicy {
   FriendStealPolicy friend_steal = 3;
   FlowerElvesPolicy elves = 4;
   FlowerMarketPolicy market = 5;
+  ElvesPlantPolicy elves_plant = 6;
+}
+
+// Controls the two-flower planting cycle that produces flower elves.
+message ElvesPlantPolicy {
+  bool enabled = 1;
+  int32 main_flower_id = 2;
+  int32 secondary_flower_id = 3;
+  int32 main_land_count = 4;
+  bool use_speed_up_ticket = 5;
+  int32 elves_spawn_cap = 6;
+  int32 harvest_delay_seconds = 7;
+  // At 22:00 local game time, collect ready elves even when auto harvest is off.
+  bool night_harvest_enabled = 8;
+  // Opt-in: visit only these game friends and request an elf steal when the
+  // observed land and daily quotas permit it. Independent of auto planting.
+  bool steal_friend_elves_enabled = 9;
+  repeated int64 friend_uids = 10;
 }
 
 message CultivatePolicy {
@@ -352,6 +380,8 @@ message UnionFlowerPolicy {
   SelectionMode take_mode = 6;
   repeated int32 take_qualities = 7;
   repeated int32 take_flower_ids = 8;
+  // Take each shared flower only while personal inventory has none.
+  bool take_zero_inventory_only = 9;
 }
 
 message UnionRacePolicy {
@@ -393,6 +423,9 @@ message UnionRacePolicy {
   // deletion and its preflight refresh. Zero uses 120 seconds; clamped to
   // 30..3600 seconds. This is a conservative local guard, not a server limit.
   int32 delete_interval_seconds = 16;
+  // Skip plant-harvest pool tasks when target flower stock exceeds this count.
+  // Zero disables the inventory ceiling.
+  int32 plant_harvest_max_inventory = 17;
 }
 
 message UnionLandPolicy {

@@ -117,12 +117,18 @@ fun WorkspaceScreen(viewModel: WorkspaceViewModel, onBack: () -> Unit) {
                 DeletionProgressCard(status?.deletionFailed ?: account?.deletionFailed ?: false, status?.takeIf { it.hasDeletionProgress() }?.deletionProgress, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             } else {
                 val issues = Format.statusIssues(status)
+                val diagnostics = status?.diagnostics
                 val onSettings = tab == WorkspaceTab.MORE && more == MoreTab.SETTINGS
                 AccountIssuesBanner(
                     issues = issues,
-                    hint = restrictionHint(issues, screen.policy),
+                    hint = restrictionHint(diagnostics),
                     onOpenSettings = if (onSettings) null else ({ tab = WorkspaceTab.MORE; more = MoreTab.SETTINGS }),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    title = when {
+                        diagnostics?.requestsPaused != true -> "异常信息"
+                        diagnostics.requestRetryAtMs > 0 -> "请求保护中"
+                        else -> "恢复待处理"
+                    },
                 )
             }
             val settings = tab == WorkspaceTab.MORE && more == MoreTab.SETTINGS

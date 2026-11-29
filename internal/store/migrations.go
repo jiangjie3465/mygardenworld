@@ -7,7 +7,7 @@ import (
 	"fmt"
 )
 
-const currentSchemaVersion = 17
+const currentSchemaVersion = 21
 
 var (
 	ErrUnversionedDatabase = errors.New("unversioned database is not supported")
@@ -233,7 +233,7 @@ CREATE INDEX idx_redeem_outbox_pending ON redeem_exchange_outbox(status, next_at
 		sql: `
 ALTER TABLE redeem_sources DROP COLUMN accepted_count;
 ALTER TABLE redeem_sources DROP COLUMN invalid_count;
-		`,
+`,
 	},
 	{
 		version: 7,
@@ -305,14 +305,49 @@ ALTER TABLE account_request_safety ADD COLUMN last_fresh_login_ms INTEGER NOT NU
 `},
 	{version: 15, name: "durable bounded account deletion", apply: migrateAccountDeletion},
 	{version: 16, name: "account deletion progress independent of history", sql: accountDeletionProgressMigration},
-	{
-		version: 17,
-		name:    "mobile token sessions",
-		apply:   migrateMobileTokensV17,
-	},
+	{version: 17, name: "daily speed-up ticket reservations", sql: speedUpTicketMigration},
+	{version: 18, name: "daily flower-elf aid help reservations", sql: `
+CREATE TABLE IF NOT EXISTS account_elves_aid_help_daily (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    day_id INTEGER NOT NULL,
+    friend_uid INTEGER NOT NULL CHECK(friend_uid > 0),
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(account_id, day_id, friend_uid)
+);
+`},
+	{version: 19, name: "bounded fresh authentication recovery", sql: `
+ALTER TABLE account_request_safety ADD COLUMN fresh_login_attempts INTEGER NOT NULL DEFAULT 0 CHECK(fresh_login_attempts >= 0);
+UPDATE account_request_safety SET fresh_login_attempts = fresh_login_attempted;
+ALTER TABLE account_request_safety DROP COLUMN fresh_login_attempted;
+`},
+	{version: 20, name: "durable channel device identities", sql: `
+CREATE TABLE IF NOT EXISTS login_device_identities (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    channel TEXT NOT NULL CHECK(channel IN ('ios', 'alipay')),
+    username TEXT NOT NULL,
+    account_id INTEGER UNIQUE REFERENCES accounts(id) ON DELETE CASCADE,
+    device_id TEXT NOT NULL CHECK(length(device_id) BETWEEN 1 AND 256),
+    source TEXT NOT NULL CHECK(source IN ('session', 'generated')),
+    touched_ms INTEGER NOT NULL,
+    PRIMARY KEY(user_id, channel, username)
+);
+CREATE INDEX IF NOT EXISTS idx_login_devices_pending ON login_device_identities(user_id, touched_ms) WHERE account_id IS NULL;
+`},
+	// The Android branch used v17 for mobile tokens, while upstream used v17
+	// for speed-up tickets. Reconcile both histories without changing old rows.
+	{version: 21, name: "reconcile mobile sessions and speed-up tickets", sql: speedUpTicketMigration, apply: migrateMobileTokens},
 }
 
-func migrateMobileTokensV17(ctx context.Context, tx *sql.Tx) error {
+const speedUpTicketMigration = `
+CREATE TABLE IF NOT EXISTS account_speed_up_ticket_daily (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    day_id INTEGER NOT NULL,
+    reserved_count INTEGER NOT NULL DEFAULT 0 CHECK(reserved_count >= 0),
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+`
+
+func migrateMobileTokens(ctx context.Context, tx *sql.Tx) error {
 	var tableCount int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'refresh_tokens'`,

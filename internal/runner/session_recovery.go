@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	pb "github.com/SilkageNet/mygardenworld/gen/mygardenworld/v1"
 	"github.com/SilkageNet/mygardenworld/internal/babigame"
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
 	"github.com/SilkageNet/mygardenworld/internal/state"
-	"github.com/SilkageNet/mygardenworld/internal/store"
 )
 
 const freshRecoveryInterval = 30 * time.Minute
@@ -22,47 +20,11 @@ type recoveryProbePermit struct {
 	revision uint64
 }
 
-func freshRecoveryAvailable(s store.AccountRequestSafety, now time.Time) bool {
-	return s.RestrictionCode == 5000 && s.RestrictionAttempts >= 1 && now.UnixMilli() >= s.RestrictedUntilMS &&
-		!s.FreshLoginAttempted && (s.LastFreshLoginMS == 0 || now.UnixMilli() >= s.LastFreshLoginMS+freshRecoveryInterval.Milliseconds())
-}
-
-func (r *Runner) freshRecoveryEligible(now time.Time) bool {
+// Routing is independent of admission: exhaustion must never fall back to cache.
+func (r *Runner) prefersFreshRecovery() bool {
 	p := r.Policy()
 	s, _ := r.accountSafetySnapshot()
-	return p.GetAutomationEnabled() && r.freshRecoveryOptedIn(p) && freshRecoveryAvailable(s, now)
-}
-
-// freshRecoveryOptedIn is the policy switch or an explicit user command made
-// during the current 5000 incident. Without either, a session the server has
-// expired could never recover: the cache is rejected and fresh auth refused.
-func (r *Runner) freshRecoveryOptedIn(p *pb.Policy) bool {
-	if p.GetBasic().GetServerErrorFreshLoginEnabled() {
-		return true
-	}
-	r.safetyMu.Lock()
-	defer r.safetyMu.Unlock()
-	return r.manualFreshLogin
-}
-
-// grantManualFreshLogin authorizes fresh authentication for the active 5000
-// incident after an explicit connect/enable command. Outside an incident it is
-// a no-op so a stale grant cannot authorize a later, unrelated incident.
-func (r *Runner) grantManualFreshLogin() {
-	r.safetyMu.Lock()
-	if r.safety.RestrictionCode != 5000 || r.manualFreshLogin {
-		r.safetyMu.Unlock()
-		return
-	}
-	r.manualFreshLogin = true
-	until := r.safety.RestrictedUntilMS
-	r.safetyMu.Unlock()
-	message := "已收到手动启动，5000 保护冷却结束后允许本次事件使用一次新认证登录"
-	if until > time.Now().UnixMilli() {
-		message += fmt.Sprintf("（%s 后）", time.UnixMilli(until).Local().Format("01/02 15:04:05"))
-	}
-	r.emit(Event{Kind: "account_recovery_authentication", Category: "account", Domain: "account.request", Action: "authorized",
-		Label: "账号恢复认证", Message: message, Level: "info"})
+	return s.RestrictionCode != 0 && p.GetAutomationEnabled() && p.GetBasic().GetServerErrorFreshLoginEnabled()
 }
 
 // Reserve at the last boundary before channel authentication. Never let cache
@@ -74,25 +36,39 @@ func (r *Runner) reserveFreshRecovery(ctx context.Context, now time.Time) error 
 	p := r.Policy()
 	r.safetyMu.Lock()
 	defer r.safetyMu.Unlock()
-	if r.safety.RestrictionCode != 5000 {
+	manual := r.manualRecoveryAtRevision(ctx, r.safetyRevision)
+	if r.safety.RestrictionCode == 0 {
 		return nil
 	}
-	if !p.GetAutomationEnabled() || (!p.GetBasic().GetServerErrorFreshLoginEnabled() && !r.manualFreshLogin) || !freshRecoveryAvailable(r.safety, now) {
-		return fmt.Errorf("5000 保护中未获准重新认证（需开启自动化和独立开关、冷却已结束，且本次未尝试、距上次至少 30 分钟）；可检查设置后手动登录")
+	if !p.GetAutomationEnabled() && !manual {
+		return &recoveryBlockedError{reason: "自动化已暂停，等待手动启动；未发送恢复认证，未延长服务端冷却"}
+	}
+	maxAttempts := int(p.GetBasic().GetServerErrorFreshLoginMaxAttempts())
+	if !manual && r.safety.FreshLoginAttempts >= maxAttempts {
+		return &recoveryBlockedError{reason: fmt.Sprintf("异常恢复已尝试 %d/%d 次，达到自动重新认证上限；等待手动处理，未延长服务端冷却", r.safety.FreshLoginAttempts, maxAttempts)}
+	}
+	if until := time.UnixMilli(r.safety.LastFreshLoginMS).Add(freshRecoveryInterval); !manual && r.safety.LastFreshLoginMS != 0 && now.Before(until) {
+		return &recoveryBlockedError{reason: fmt.Sprintf("异常恢复已尝试 %d/%d 次；重新认证间隔未到，%s 后尝试；未延长服务端冷却", r.safety.FreshLoginAttempts, maxAttempts, until.Local().Format("15:04:05")), retryAt: until}
 	}
 	if r.db == nil {
 		return fmt.Errorf("无法持久化恢复认证额度，未发送登录请求")
 	}
-	allowed, err := r.db.ReserveFreshRecovery(ctx, r.account.ID, now.UnixMilli(), freshRecoveryInterval.Milliseconds())
+	var allowed bool
+	var err error
+	if manual {
+		allowed, err = r.db.ReserveManualRecovery(ctx, r.account.ID, now.UnixMilli())
+	} else {
+		allowed, err = r.db.ReserveFreshRecovery(ctx, r.account.ID, now.UnixMilli(), freshRecoveryInterval.Milliseconds(), maxAttempts)
+	}
 	if err != nil {
 		return fmt.Errorf("保存恢复认证额度失败，未发送登录请求: %w", err)
 	}
 	if !allowed {
-		return fmt.Errorf("恢复认证额度已占用，未发送登录请求")
+		return &recoveryBlockedError{reason: "恢复认证额度未获批准，未发送登录请求；请检查设置后手动重新登录"}
 	}
-	r.safety.FreshLoginAttempted = true
+	r.safety.FreshLoginAttempts++
 	r.safety.LastFreshLoginMS = now.UnixMilli()
-	r.log.Info("5000 recovery reserved one fresh authentication", "account_id", r.account.ID)
+	r.log.Info("recovery reserved fresh authentication", "account_id", r.account.ID, "manual", manual, "attempt", r.safety.FreshLoginAttempts, "max_attempts", maxAttempts)
 	return nil
 }
 
@@ -105,8 +81,11 @@ func (r *Runner) checkFreshRecoveryAuthorization(ctx context.Context) error {
 	}
 	s, _ := r.accountSafetySnapshot()
 	p := r.Policy()
-	if s.RestrictionCode == 5000 && (!p.GetAutomationEnabled() || !r.freshRecoveryOptedIn(p)) {
-		return fmt.Errorf("自动化或 5000 重新登录开关已关闭，取消恢复认证")
+	if s.RestrictionCode != 0 && !p.GetAutomationEnabled() && !r.manualRecoveryAuthorized(ctx) {
+		return &recoveryBlockedError{reason: "自动化已暂停，等待手动启动；未发送恢复认证，未延长服务端冷却"}
+	}
+	if s.RestrictionCode != 0 && !p.GetBasic().GetServerErrorFreshLoginEnabled() && !r.manualRecoveryAuthorized(ctx) {
+		return &recoveryBlockedError{reason: "缓存会话不可用，且未允许自动重新登录；请手动重新登录或开启“异常后重新认证”，未延长服务端冷却"}
 	}
 	return nil
 }
