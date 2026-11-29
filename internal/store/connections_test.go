@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -149,7 +150,13 @@ func TestDatabasePathIsNotDSNOptions(t *testing.T) {
 			t.Errorf("databaseFileURL(%q)=%q, want %q", tc.path, got, tc.want)
 		}
 	}
-	db, err := Open(t.Context(), filepath.Join(t.TempDir(), "garden ?mode=ro#test.db"))
+	filename := "garden ?mode=ro#test.db"
+	if runtime.GOOS == "windows" {
+		// Windows forbids question marks in filenames. Its DSN escaping is
+		// still covered by the URL assertions above.
+		filename = "garden %3Fmode=ro#test.db"
+	}
+	db, err := Open(t.Context(), filepath.Join(t.TempDir(), filename))
 	if err != nil {
 		t.Fatal(err)
 	}

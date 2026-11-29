@@ -131,7 +131,8 @@ func testOpenReconcilesMobileAndUpstreamSchema(t *testing.T, versionBefore int, 
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
-		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE)`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'active')`,
+		`CREATE TABLE accounts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, channel TEXT NOT NULL, username TEXT NOT NULL, deletion_pending INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE refresh_tokens (
 		    id         INTEGER PRIMARY KEY AUTOINCREMENT,
 		    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -149,6 +150,16 @@ func testOpenReconcilesMobileAndUpstreamSchema(t *testing.T, versionBefore int, 
 		if _, err := previous.ExecContext(ctx, statement); err != nil {
 			_ = previous.Close()
 			t.Fatal(err)
+		}
+	}
+	if versionBefore == 20 {
+		for _, migration := range migrations {
+			if migration.version == versionBefore {
+				if _, err := previous.ExecContext(ctx, migration.sql); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
 		}
 	}
 	if mobileBefore {

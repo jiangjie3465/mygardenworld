@@ -214,7 +214,7 @@ func TestV20DeviceIdentityAdoptionAndRestart(t *testing.T) {
 			if again, err := db.EnsureDeviceIdentity(t.Context(), owner.ID, "ios", "game"); err != nil || again != identity {
 				t.Fatal("restart rotated identity", err)
 			}
-			if version, err := databaseVersion(t.Context(), db.writer); err != nil || version != 20 {
+			if version, err := databaseVersion(t.Context(), db.writer); err != nil || version != currentSchemaVersion {
 				t.Fatal("migration version", version, err)
 			}
 		})
