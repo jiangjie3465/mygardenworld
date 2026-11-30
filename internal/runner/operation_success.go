@@ -43,9 +43,12 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 				}
 			}
 		} else {
-			r.updateFriendTouchCooldown(view, op.TargetUID, result.finishedAt)
+			wait := r.updateFriendTouchCooldown(view, op.TargetUID, result.finishedAt)
 			if reason := friendGardenElfSkipReason(view, op.TargetUID); reason != "" && view.VisitObservedAtMs >= result.startedAt.UnixMilli() {
 				message = reason
+			} else if wait.LandID != 0 {
+				readyAt := time.UnixMilli(wait.ReadyAtMs).In(state.NextCalendarDayReset(result.finishedAt).Location())
+				message = fmt.Sprintf("为好友 %s 保留摸花次数，%s 预计 %s 成熟", view.Profiles[op.TargetUID].Name, automation.FriendTouchFlowerLabel(wait), readyAt.Format("15:04:05"))
 			}
 		}
 	case clientproto.RPCFrdStealSteal.String():
@@ -70,6 +73,9 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 		} else {
 			r.state.NoteFriendStealSuccess(op.TargetUID, op.TargetID, result.friendStealUsedBefore, result.friendStealUsedBeforeSet, result.finishedAt)
 			r.updateFriendTouchCooldown(r.state.FriendTouch(result.finishedAt), op.TargetUID, result.finishedAt)
+			if op.Reason != "" {
+				message = "摸花完成 · " + op.Reason
+			}
 		}
 	case clientproto.RPCFrdExtBuyStealCnt.String():
 		r.state.NoteFriendStealPurchase(op.TargetUID, result.friendStealBoughtBefore, result.friendStealBoughtBeforeSet, result.finishedAt)
@@ -392,15 +398,27 @@ func (r *Runner) emitCustomerOrderLimitInfo(policy *pb.Policy, now time.Time) {
 	})
 }
 
-func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64, at time.Time) {
+func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64, at time.Time) (wait state.FriendStealCandidate) {
+	until := at.Add(friendTouchRevisitDelay)
 	if view.VisitUID == uid && view.VisitObservedAtMs > 0 {
-		selection := automation.FriendFlowerSelection(r.Policy().GetPlant().GetFriendSteal())
-		if _, ok := state.PickFriendStealLandIDWithSelection(view.VisitLands, nil, r.state.RoleID(), at, selection); ok {
+		var pick state.FriendStealCandidate
+		pick, wait = automation.FriendTouchVisitChoice(r.state, r.Policy().GetPlant().GetFriendSteal(), view, at)
+		if pick.LandID != 0 {
 			r.state.ClearFriendTouchSkipEnter(uid)
-			return
+			return wait
+		}
+		if wait.LandID != 0 {
+			maturity := time.UnixMilli(wait.ReadyAtMs)
+			if maturity.Before(until) {
+				until = maturity
+			}
 		}
 	}
-	r.state.MarkFriendTouchSkipEnter(uid, at.Add(friendTouchRevisitDelay))
+	if reset := state.NextCalendarDayReset(at); reset.Before(until) {
+		until = reset
+	}
+	r.state.MarkFriendTouchSkipEnter(uid, until)
+	return wait
 }
 
 func raceTaskSuccessMessage(op *automation.PlannedOp) string {

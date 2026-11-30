@@ -137,12 +137,22 @@ func TestFriendTouchRequestsMatchMiniClientFlow(t *testing.T) {
 
 	steal, err := friendTouchStealRequest(&automation.PlannedOp{
 		Kind:      clientproto.RPCFrdStealSteal.String(),
+		Action:    "steal",
 		TargetUID: 2001,
 		TargetID:  11,
+		FlowerID:  23011,
 		Count:     1,
 	})
 	if err != nil || jsonString(t, steal) != `{"frdUid":2001,"landId":11}` {
 		t.Fatalf("steal=%s err=%v", jsonString(t, steal), err)
+	}
+
+	buy, err := friendTouchBuyRequest(&automation.PlannedOp{
+		Kind: clientproto.RPCFrdExtBuyStealCnt.String(), TargetUID: 2001,
+		TargetID: 11, FlowerID: 23011, Count: 1, ItemCost: map[int32]int32{1305: 1},
+	})
+	if err != nil || jsonString(t, buy) != `{"frdUid":2001,"buyCnt":1}` {
+		t.Fatalf("buy=%s err=%v", jsonString(t, buy), err)
 	}
 }
 

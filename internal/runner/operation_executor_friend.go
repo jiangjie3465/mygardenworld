@@ -134,7 +134,10 @@ func friendTouchBuyRequest(op *automation.PlannedOp) (clientproto.FrdExtBuySteal
 	if op == nil || op.TargetUID <= 0 || op.Count != 1 {
 		return clientproto.FrdExtBuyStealCntRequest{}, fmt.Errorf("frdExt.buyStealCnt requires frdUid and buyCnt=1")
 	}
-	if len(op.TargetUIDs) != 0 || op.TargetID != 0 || op.FlowerID != 0 || op.ItemID != 0 ||
+	// The intended land and flower bind the send-time check to the priced
+	// opportunity. The game only receives the friend and purchase count.
+	if op.TargetID < 0 || op.FlowerID < 0 || (op.TargetID == 0) != (op.FlowerID == 0) ||
+		len(op.TargetUIDs) != 0 || op.ItemID != 0 ||
 		len(op.LandIDs) != 0 || len(op.SlotIDs) != 0 || len(op.FlowerIDs) != 0 ||
 		plannedOpHasCyclicNoteTargets(op) {
 		return clientproto.FrdExtBuyStealCntRequest{}, fmt.Errorf("frdExt.buyStealCnt carries unexpected fields")
@@ -205,7 +208,8 @@ func friendTouchStealRequest(op *automation.PlannedOp) (clientproto.FrdStealStea
 		return clientproto.FrdStealStealRequest{}, fmt.Errorf("frdSteal.steal requires frdUid, landId and count=1")
 	}
 	itemIDUnexpected := op.ItemID != 0 && op.Action != "steal_elves"
-	if len(op.TargetUIDs) != 0 || itemIDUnexpected || op.FlowerID != 0 || op.VaseID != 0 || op.SlotID != 0 ||
+	flowerIDUnexpected := op.FlowerID != 0 && op.Action != "steal"
+	if len(op.TargetUIDs) != 0 || itemIDUnexpected || flowerIDUnexpected || op.VaseID != 0 || op.SlotID != 0 ||
 		len(op.LandIDs) != 0 || len(op.SlotIDs) != 0 || len(op.FlowerIDs) != 0 ||
 		plannedOpHasCyclicNoteTargets(op) || op.GoldCost != 0 || op.DiamondCost != 0 || len(op.ItemCost) != 0 {
 		return clientproto.FrdStealStealRequest{}, fmt.Errorf("frdSteal.steal carries unexpected fields")

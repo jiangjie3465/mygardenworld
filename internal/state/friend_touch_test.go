@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -64,6 +65,86 @@ func TestPickFriendStealLandIDPrefersQualityAndStock(t *testing.T) {
 	landID, ok := PickFriendStealLandID(lands, inventory, 100, now)
 	if !ok || landID != 11 {
 		t.Fatalf("land=%d ok=%v, want 11", landID, ok)
+	}
+}
+
+func TestFriendStealCandidatesRankOnePickByBaseSaleGold(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	due := now.Add(time.Minute).UnixMilli()
+	lands := map[int32]LandView{
+		1: {FlowerID: 23001, State: 3, Lvl: 20}, // Large yield, one pick for this account.
+		2: {FlowerID: 23011, State: 3, Lvl: 1},
+		3: {FlowerID: 23020, State: 2, Lvl: 1, NextTimeMs: due},
+		4: {FlowerID: 23999, State: 3, Lvl: 1}, // No catalog price.
+		5: {FlowerID: 23999, State: 2, Lvl: 1, NextTimeMs: due + 1},
+	}
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		pick int32
+	}{
+		{"one millisecond before ripe", time.UnixMilli(due - 1), 2},
+		{"at maturity", time.UnixMilli(due), 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			choices := FriendStealCandidates(lands, map[int32]int32{23020: 9999}, 100, tc.at, FriendStealSelection{})
+			var ids, values []int32
+			for _, choice := range choices {
+				ids = append(ids, choice.LandID)
+				values = append(values, choice.Value)
+			}
+			if !slices.Equal(ids, []int32{3, 2, 1, 4}) || !slices.Equal(values, []int32{21, 14, 9, 0}) {
+				t.Fatalf("ranked plots %v, base gold %v", ids, values)
+			}
+			if choices[0].ReadyAtMs != due || choices[1].ReadyAtMs != 0 {
+				t.Fatalf("unexpected maturity times: %v", choices)
+			}
+			if id, ok := PickFriendStealLandID(lands, nil, 100, tc.at); !ok || id != tc.pick {
+				t.Fatalf("best mature plot %d (%t), want %d", id, ok, tc.pick)
+			}
+		})
+	}
+}
+
+func TestFriendStealCandidatesPreferEarlierMaturityAtEqualGold(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	due := now.Add(time.Minute).UnixMilli()
+	// The two catalog values 47 and 48 both sell for 22 gold per flower.
+	lands := map[int32]LandView{
+		11: {FlowerID: 23021, State: 3, Lvl: 1},
+		12: {FlowerID: 23022, State: 2, Lvl: 1, NextTimeMs: due},
+		13: {FlowerID: 23022, State: 2, Lvl: 1, NextTimeMs: due + 1},
+	}
+	choices := FriendStealCandidates(lands, map[int32]int32{23021: 50}, 100, now, FriendStealSelection{})
+	if len(choices) != 3 || choices[0].LandID != 11 || choices[1].LandID != 12 || choices[2].LandID != 13 {
+		t.Fatalf("same-price plots ranked %v", choices)
+	}
+}
+
+func TestFriendStealCandidatesRequireKnownFutureMaturityAndEligibility(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	due := now.Add(time.Minute).UnixMilli()
+	for _, tc := range []struct {
+		name string
+		land LandView
+	}{
+		{"awaiting first water", LandView{FlowerID: 23020, State: 1, Lvl: 1, NextTimeMs: due}},
+		{"no scheduled maturity", LandView{FlowerID: 23020, State: 2, Lvl: 1}},
+		{"already picked by me", LandView{FlowerID: 23020, State: 2, Lvl: 10, StealUIDs: []int64{100}, NextTimeMs: due}},
+		{"only owner reserve remains", LandView{FlowerID: 23001, State: 2, Lvl: 1, StealUIDs: []int64{999}, NextTimeMs: due}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			choices := FriendStealCandidates(map[int32]LandView{1: tc.land}, nil, 100, now, FriendStealSelection{})
+			if len(choices) != 0 {
+				t.Fatalf("ineligible future candidate: %v", choices)
+			}
+		})
+	}
+	// A single elf excludes the entire garden, even when all candidate
+	// ordinary flowers are scheduled for later.
+	lands := map[int32]LandView{1: {ElvesID: 7001}, 2: {FlowerID: 23020, State: 2, Lvl: 1, NextTimeMs: due}}
+	if choices := FriendStealCandidates(lands, nil, 100, now, FriendStealSelection{}); len(choices) != 0 {
+		t.Fatalf("elf garden contributed future candidates: %v", choices)
 	}
 }
 

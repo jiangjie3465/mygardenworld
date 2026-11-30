@@ -1,7 +1,9 @@
 package automation
 
 import (
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -220,7 +222,7 @@ func TestFriendTouchNoOpWhenNobodyStealable(t *testing.T) {
 	}
 }
 
-func TestFriendTouchPrefersHigherQualityLowerStockLand(t *testing.T) {
+func TestFriendTouchEqualValuePrefersLowerStock(t *testing.T) {
 	s := state.New()
 	s.ApplyV([]byte(`{"7":{"0":{"0":100,"1":{"23001":5,"23002":50}}}}`))
 	policy := &pb.FriendStealPolicy{
@@ -236,7 +238,113 @@ func TestFriendTouchPrefersHigherQualityLowerStockLand(t *testing.T) {
 		t.Fatal("expected steal op")
 	}
 	if op.Kind != clientproto.RPCFrdStealSteal.String() || op.TargetID != 11 {
-		t.Fatalf("want higher-quality lower-stock land 11, got %+v", op)
+		t.Fatalf("want lower-stock land 11 for equal prices, got %+v", op)
+	}
+}
+
+func TestFriendTouchAllocatesAttemptsByValueAndMaturity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		target   int32
+		used     int32
+		coins    int32
+		autoBuy  bool
+		matures  string
+		flower   int32
+		wantLand int32 // zero means hold the remaining attempt
+		wantBuy  bool
+	}{
+		{"mature high value wins", 1, 0, 0, false, "now", 23011, 12, false},
+		{"only remaining attempt waits", 10, 9, 0, false, "later", 23011, 0, false},
+		{"specific target limits plentiful quota", 1, 0, 0, false, "later", 23011, 0, false},
+		{"two attempts can cover both", 10, 8, 0, false, "later", 23011, 11, false},
+		{"equal value is picked now", 1, 0, 0, false, "later", 23002, 11, false},
+		{"flower matures at reset", 1, 0, 0, false, "reset", 23011, 11, false},
+		{"flower belongs to tomorrow", 1, 0, 0, false, "tomorrow", 23011, 11, false},
+		{"existing attempt plus affordable extra", 11, 9, 1, true, "later", 23011, 11, false},
+		{"unaffordable extra does not inflate capacity", 11, 9, 0, true, "later", 23011, 0, false},
+		{"last affordable purchase waits", 12, 10, 1, true, "later", 23011, 0, false},
+		{"paid opportunity must be mature", 11, 10, 1, true, "now", 23011, 12, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := state.New()
+				policy := &pb.FriendStealPolicy{Enabled: true, FriendMode: pb.SelectionMode_SELECTION_MODE_SPECIFIC,
+					FriendCounts: map[int64]int32{2001: tc.target}, AutoBuyTimes: tc.autoBuy}
+				now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: tc.used})
+				s.ApplyV([]byte(fmt.Sprintf(`{"7":{"0":{"0":100,"32":{"1305":%d}}}}`, tc.coins)))
+				maturity := map[string]time.Time{
+					"now": now, "later": now.Add(time.Minute),
+					"reset": state.NextCalendarDayReset(now), "tomorrow": state.NextCalendarDayReset(now).Add(time.Hour),
+				}[tc.matures]
+				s.ApplyV([]byte(fmt.Sprintf(`{"133":{"0":{"0":2001,"1":{
+					"11":{"0":23001,"1":3,"2":1},"12":{"0":%d,"1":2,"2":1,"5":%d}
+				}}}}`, tc.flower, maturity.UnixMilli())))
+				op, ok := PlanOneFriendTouch(s, policy, now)
+				if tc.wantLand == 0 {
+					if ok {
+						t.Fatalf("expected to save the last attempt, got %+v", op)
+					}
+					_, wait := FriendTouchVisitChoice(s, policy, s.FriendTouch(now), now)
+					if wait.LandID != 12 || wait.ReadyAtMs != maturity.UnixMilli() {
+						t.Fatalf("reserved flower %+v, want plot 12 at %v", wait, maturity)
+					}
+					return
+				}
+				wantKind := clientproto.RPCFrdStealSteal.String()
+				if tc.wantBuy {
+					wantKind = clientproto.RPCFrdExtBuyStealCnt.String()
+				}
+				wantFlower := int32(23001)
+				if tc.wantLand == 12 {
+					wantFlower = tc.flower
+				}
+				if !ok || op.TargetID != tc.wantLand || op.FlowerID != wantFlower || op.Kind != wantKind ||
+					!strings.Contains(op.Reason, "参考售价") || !strings.Contains(op.Reason, state.FlowerName(wantFlower)) {
+					t.Fatalf("unexpected selection: %+v", op)
+				}
+			})
+		})
+	}
+}
+
+func TestFriendTouchReevaluatesFreshGardenDuringWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := state.New()
+		now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: 9})
+		ready := now.Add(2 * time.Minute)
+		policy := &pb.FriendStealPolicy{Enabled: true}
+		s.ApplyV([]byte(fmt.Sprintf(`{"133":{"0":{"0":2001,"1":{
+			"11":{"0":23001,"1":3,"2":1},"12":{"0":23011,"1":2,"2":1,"5":%d}
+		}}}}`, ready.UnixMilli())))
+		s.MarkFriendTouchSkipEnter(2001, ready)
+		if op, ok := PlanOneFriendTouch(s, policy, now); ok {
+			t.Fatalf("planned before reserved flower was ready: %+v", op)
+		}
+		s.ApplyV([]byte(`{"111":{"2":{"12":{"0":0,"1":0}}}}`))
+		op, ok := PlanOneFriendTouch(s, policy, now)
+		if !ok || op.TargetID != 11 || op.Kind != clientproto.RPCFrdStealSteal.String() {
+			t.Fatalf("expected the remaining flower after the unripe crop disappeared, got %+v", op)
+		}
+	})
+}
+
+func TestFriendTouchRechecksPricedCropEvenWhenLandIDIsUnchanged(t *testing.T) {
+	for _, used := range []int32{0, 10} {
+		t.Run(fmt.Sprintf("used_%d", used), func(t *testing.T) {
+			s := state.New()
+			policy := &pb.FriendStealPolicy{Enabled: true, AutoBuyTimes: true}
+			now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: used})
+			s.ApplyV([]byte(`{"7":{"0":{"0":100,"32":{"1305":1}}},"133":{"0":{"0":2001,"1":{"11":{"0":23011,"1":3,"2":1}}}}}`))
+			op, ok := PlanOneFriendTouch(s, policy, now)
+			if !ok || op.FlowerID != 23011 {
+				t.Fatalf("expected planned rose pick or purchase: %+v", op)
+			}
+			s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23001,"1":3,"2":1}}}}`))
+			if err := ValidateFriendTouchMutation(s, policy, &op, now); err == nil {
+				t.Fatal("queued operation for the more valuable crop passed after replacement")
+			}
+		})
 	}
 }
 

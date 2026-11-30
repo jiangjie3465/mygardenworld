@@ -211,6 +211,11 @@
 // picking or buying an attempt. An elf or an elf-pick record on any plot
 // excludes that friend. The designated-friend elf policy can send stealElves=1
 // only while ordinary flower picking is disabled.
+// The client's bag values one flower for direct sale at
+// ceil(c_flower.gld * c_flower.$sellGld / 10000) before the account's gold
+// bonus. Ordinary picks use one flower as the baseline. The account's
+// skillPickExt can award an extra flower on a successful ordinary pick.
+// Used and purchased attempts are per friend.
 // A successful enterFrdSteal can return an empty delta while the last used
 // counter still belongs to yesterday. Defer verification until a later retry
 // or current-day evidence from login, lazySync, or another state update.

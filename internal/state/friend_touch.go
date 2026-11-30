@@ -421,8 +421,7 @@ func ReadyFriendStealLandID(lands map[int32]LandView, now time.Time) (int32, boo
 	return PickFriendStealLandID(lands, nil, 0, now)
 }
 
-// PickFriendStealLandID prefers higher flower quality, then lower inventory stock,
-// then lower land level, then lower land id. Lands already stolen by selfUID are skipped.
+// PickFriendStealLandID returns the most valuable available ordinary pick.
 func PickFriendStealLandID(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time) (int32, bool) {
 	return PickFriendStealLandIDWithSelection(lands, inventory, selfUID, now, FriendStealSelection{})
 }
@@ -438,23 +437,44 @@ type FriendStealSelection struct {
 // PickFriendStealLandIDWithSelection skips the entire garden when any plot
 // shows elf evidence, then applies the configured ordinary flower filters.
 func PickFriendStealLandIDWithSelection(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection) (int32, bool) {
+	for _, candidate := range FriendStealCandidates(lands, inventory, selfUID, now, selection) {
+		if candidate.ReadyAtMs <= now.UnixMilli() {
+			return candidate.LandID, true
+		}
+	}
+	return 0, false
+}
+
+// FriendStealCandidate describes one pick from the observed crop. Value is
+// the backpack base sale gold for one flower, or zero if unknown. It excludes
+// the chance-based extra flower from skillPickExt. Crop yield limits whether
+// a friend may take a flower from the owner's remaining stock.
+type FriendStealCandidate struct {
+	LandID    int32
+	FlowerID  int32
+	Value     int32
+	ReadyAtMs int64 // zero when the server already marks the plot mature
+
+	quality int32
+	stock   int32
+	level   int
+}
+
+// FriendStealCandidates ranks eligible ordinary flowers by per-pick value,
+// including regrowing crops with an observed maturity time. Equal values favor
+// ready or earlier-maturing flowers, then the usual quality and stock order.
+func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection) []FriendStealCandidate {
 	if len(lands) == 0 || FriendGardenHasElf(lands) {
-		return 0, false
+		return nil
 	}
 	qualities := positiveInt32Set(selection.Qualities)
 	flowerIDs := positiveInt32Set(selection.FlowerIDs)
 	excludedFlowerIDs := positiveInt32Set(selection.ExcludeFlowerIDs)
 	nowMs := now.UnixMilli()
-	type candidate struct {
-		landID   int32
-		quality  int32
-		stock    int32
-		lvl      int
-		flowerID int32
-	}
-	candidates := make([]candidate, 0, len(lands))
+	candidates := make([]FriendStealCandidate, 0, len(lands))
 	for landID, land := range lands {
-		if !friendLandStealable(land, selfUID, nowMs) {
+		readyAtMs, ok := friendPickReadyAt(land, selfUID)
+		if !ok {
 			continue
 		}
 		flowerID := int32(land.FlowerID)
@@ -468,37 +488,41 @@ func PickFriendStealLandIDWithSelection(lands map[int32]LandView, inventory map[
 		if excludedFlowerIDs[flowerID] {
 			continue
 		}
-		stock := int32(0)
-		if inventory != nil {
-			stock = inventory[flowerID]
+		value := FlowerBaseSaleGold(flowerID)
+		if value == 0 && readyAtMs > nowMs {
+			continue
 		}
-		candidates = append(candidates, candidate{
-			landID:   landID,
-			quality:  quality,
-			stock:    stock,
-			lvl:      land.Lvl,
-			flowerID: flowerID,
+		candidates = append(candidates, FriendStealCandidate{
+			LandID:    landID,
+			FlowerID:  flowerID,
+			Value:     value,
+			ReadyAtMs: readyAtMs,
+			quality:   quality,
+			stock:     inventory[flowerID],
+			level:     land.Lvl,
 		})
-	}
-	if len(candidates) == 0 {
-		return 0, false
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
+		readyA, readyB := max(a.ReadyAtMs, nowMs), max(b.ReadyAtMs, nowMs)
 		switch {
+		case a.Value != b.Value:
+			return a.Value > b.Value
+		case readyA != readyB:
+			return readyA < readyB
 		case a.quality != b.quality:
 			return a.quality > b.quality
 		case a.stock != b.stock:
 			return a.stock < b.stock
-		case a.lvl != b.lvl:
-			return a.lvl < b.lvl
-		case a.flowerID != b.flowerID:
-			return a.flowerID < b.flowerID
+		case a.level != b.level:
+			return a.level < b.level
+		case a.FlowerID != b.FlowerID:
+			return a.FlowerID < b.FlowerID
 		default:
-			return a.landID < b.landID
+			return a.LandID < b.LandID
 		}
 	})
-	return candidates[0].landID, true
+	return candidates
 }
 
 func positiveInt32Set(values []int32) map[int32]bool {
@@ -529,24 +553,24 @@ func FriendGardenHasElf(lands map[int32]LandView) bool {
 	return false
 }
 
-func friendLandStealable(land LandView, selfUID int64, nowMs int64) bool {
+func friendPickReadyAt(land LandView, selfUID int64) (int64, bool) {
 	if !land.IsPlanted() {
-		return false
+		return 0, false
 	}
 	if selfUID > 0 && int64SliceContains(land.StealUIDs, selfUID) {
-		return false
+		return 0, false
 	}
 	yield, ok := FlowerLvlYieldByID(int32(land.FlowerID), int32(land.Lvl))
 	if !ok || yield.CropGets-int32(len(land.StealUIDs)) <= yield.Left {
-		return false
+		return 0, false
 	}
 	switch land.State {
 	case 3:
-		return true
+		return 0, true
 	case 2:
-		return land.NextTimeMs > 0 && land.NextTimeMs <= nowMs
+		return land.NextTimeMs, land.NextTimeMs > 0
 	default:
-		return false
+		return 0, false
 	}
 }
 

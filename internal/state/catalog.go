@@ -914,6 +914,32 @@ func FlowerValue(id int32) int32 {
 	return flower.Gold
 }
 
+var flowerSaleRate = sync.OnceValue(func() int32 {
+	raw, ok := StaticRow("c_flower", -1)
+	var row struct {
+		SellGold int32 `json:"$sellGld"`
+	}
+	if !ok || json.Unmarshal(raw, &row) != nil {
+		return 0
+	}
+	return row.SellGold
+})
+
+// FlowerBaseSaleGold returns the backpack sale value of one flower before
+// account bonuses: ceil(c_flower.gld * c_flower.$sellGld / 10000).
+// Zero means the catalog does not provide a positive price.
+func FlowerBaseSaleGold(id int32) int32 {
+	gold, rate := FlowerValue(id), flowerSaleRate()
+	if gold <= 0 || rate <= 0 {
+		return 0
+	}
+	value := (int64(gold)*int64(rate) + 9999) / 10000
+	if value > math.MaxInt32 {
+		return 0
+	}
+	return int32(value)
+}
+
 func isFlowerItemID(id int32) bool {
 	return int(id) >= FlowerSeedLow && int(id) < FlowerSeedHigh
 }
