@@ -29,6 +29,8 @@ message FriendTouchFriendView {
   int32 bought_count = 9;
   bool quota_observed = 10;
   bool availability_observed = 11;
+  // The daemon always skips ordinary and elf picks for this game role.
+  bool fixed_pick_excluded = 12;
 }
 
 message LandView {

@@ -431,7 +431,7 @@ private fun LazyListScope.gardenSection(policy: Policy, workspace: WorkspaceUiSt
         val friendMode = f.friendMode.or(SelectionMode.SELECTION_MODE_ALL)
         val garden = workspace.state?.takeIf { it.hasGarden() }?.garden
         SectionCard("好友摸花", defaultOpen = false) {
-            Note("仅自动摸取服务端明确标记为可摸的成熟鲜花；花灵摸取尚缺少状态与成功回包实测，因此不会发送 stealElves=1。")
+            Note("标记为「固定跳过」的好友，普通花和花灵都不摸，也不兑换次数。对其他好友，自动摸花只要发现一块地带花灵，就跳过整个花园。")
             StatusSwitchRow("自动摸花", f.enabled, editable, status = settingStatus(workspace.capabilities, "plant.friend_steal")) { v -> edit { it.friendSteal { enabled = v } } }
             SegmentedRow("好友范围", friendMode, FRIEND_MODES, editable) { v -> edit { it.friendSteal { setFriendMode(v) } } }
             SegmentedRow("鲜花范围", flowerMode, SELECTION_MODES, editable) { v -> edit { it.friendSteal { mode = v } } }
@@ -505,7 +505,7 @@ private fun LazyListScope.gardenSection(policy: Policy, workspace: WorkspaceUiSt
             SwitchRow("领取协助", aid.receiveAid, editable) { v -> edit { it.elves { receiveAid = v } } }
             SwitchRow("协助好友", aid.helpFriend, editable) { v -> edit { it.elves { helpFriend = v } } }
             StatusSwitchRow("摸取指定好友花灵", p.stealFriendElvesEnabled, editable,
-                "仅访问已选好友，共用好友摸花次数。", settingStatus(workspace.capabilities, "plant.friend_steal_elves"),
+                "关闭「自动摸花」后，使用现有次数摸取所选好友的花灵。标为「固定跳过」的好友无法选择。", settingStatus(workspace.capabilities, "plant.friend_steal_elves"),
             ) { v -> edit { it.elvesPlant { stealFriendElvesEnabled = v } } }
             if (p.stealFriendElvesEnabled) {
                 when {
@@ -513,7 +513,12 @@ private fun LazyListScope.gardenSection(policy: Policy, workspace: WorkspaceUiSt
                     garden.friendTouchFriendsCount == 0 -> Note("游戏好友列表为空。")
                     else -> garden.friendTouchFriendsList.forEach { friend ->
                         val uid = friend.uid
-                        SwitchRow(friend.name.trim().ifBlank { "好友 ${uid}" }, uid in p.friendUidsList, editable, "UID ${uid}") { checked ->
+                        SwitchRow(
+                            friend.name.trim().ifBlank { "好友 ${uid}" },
+                            !friend.fixedPickExcluded && uid in p.friendUidsList,
+                            editable && !friend.fixedPickExcluded,
+                            if (friend.fixedPickExcluded) "UID ${uid} · 固定跳过" else "UID ${uid}",
+                        ) { checked ->
                             edit {
                                 it.elvesPlant {
                                     val selected = if (checked) (friendUidsList + uid).distinct() else friendUidsList.filter { id -> id != uid }
@@ -550,7 +555,7 @@ private fun FriendTouchList(
                 Text("${friends.size} 人", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             friends.forEach { friend ->
-                val isExcluded = friend.uid in excluded
+                val isExcluded = friend.fixedPickExcluded || friend.uid in excluded
                 val target = counts[friend.uid] ?: 0
                 val name = friend.name.trim().ifBlank { if (friend.profileObserved) "UID ${friend.uid}" else "好友 ${friend.uid}" }
                 val targetMax = friend.baseStealMax + if (autoBuy) maxBuyPerFriend else friend.boughtCount
@@ -563,11 +568,16 @@ private fun FriendTouchList(
                             Text(name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, color = if (isExcluded) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface)
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("UID ${friend.uid} · " + if (friend.quotaObserved) "今日 ${friend.stolenCount}/${friend.stealMax}" else "次数未同步", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Badge(if (!friend.availabilityObserved) "状态待同步" else if (friend.canSteal) "可摘" else "暂不可摘")
+                                Badge(when {
+                                    friend.fixedPickExcluded -> "固定跳过"
+                                    !friend.availabilityObserved -> "状态待同步"
+                                    friend.canSteal -> "可摘"
+                                    else -> "暂不可摘"
+                                })
                             }
                         }
                         Text("排除", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Switch(checked = isExcluded, onCheckedChange = { onExcluded(friend.uid, it) }, enabled = enabled, modifier = Modifier.padding(start = 4.dp))
+                        Switch(checked = isExcluded, onCheckedChange = { onExcluded(friend.uid, it) }, enabled = enabled && !friend.fixedPickExcluded, modifier = Modifier.padding(start = 4.dp))
                     }
                     if (specific && !isExcluded) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

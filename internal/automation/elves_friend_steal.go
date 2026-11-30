@@ -51,11 +51,13 @@ func friendStealElvesOperations(s *state.State, plant *pb.PlantPolicy, now time.
 }
 
 // PlanOneFriendStealElves advances designated-friend elf stealing by at most one op.
+// Ordinary friend picking excludes entire gardens containing an elf, including
+// friends that have also been selected for elf picking.
 // Client (v184): stealElves=!!elvesId; icon requires getStealCntLeftNumByFrdUid>0 and
 // empty elvesStealUids; daily cap is c_flowerElves.$sneakMax via IFrdSteal.stealElvesCnt.
 func PlanOneFriendStealElves(s *state.State, plant *pb.PlantPolicy, now time.Time) (PlannedOp, bool) {
 	p := elvesPlantPolicy(plant)
-	if s == nil || p == nil || !p.GetStealFriendElvesEnabled() {
+	if s == nil || !p.GetStealFriendElvesEnabled() || plant.GetFriendSteal().GetEnabled() {
 		return PlannedOp{}, false
 	}
 	goal := Goal{ID: "farm.elves_friend_steal", Category: CategoryPlant, Domain: "farm.elves_steal", Label: "摸取花灵", Priority: 56}
@@ -93,7 +95,7 @@ func PlanOneFriendStealElves(s *state.State, plant *pb.PlantPolicy, now time.Tim
 		friendSet[uid] = struct{}{}
 	}
 	for _, uid := range p.GetFriendUids() {
-		if uid <= 0 {
+		if uid <= 0 || FixedFriendTouchExclusion(uid) != "" {
 			continue
 		}
 		if _, ok := seen[uid]; ok {
@@ -125,7 +127,7 @@ func PlanOneFriendStealElves(s *state.State, plant *pb.PlantPolicy, now time.Tim
 		// Do NOT gate on OtherInfo.IsSteal: that flag is ordinary flower-steal
 		// availability. Elf steals only need per-friend stealLeft + land.elvesId
 		// (client: getStealCntLeftNumByFrdUid>0 and empty elvesStealUids).
-		if !friendTouchStealMapFresh(view, now) {
+		if !FriendTouchStealMapFresh(view, now) {
 			// frdHome.getFrdHomeInfo syncs lands only; stealMap/rTime come from
 			// login/lazySync NS 111.0. Re-entering cannot populate today's quota.
 			planned := blockedFriendTouch("frdSteal 今日已摸次数未同步（缺少 111.0.rTime），拒绝假定为 0")

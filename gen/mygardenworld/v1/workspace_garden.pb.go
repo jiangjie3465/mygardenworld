@@ -127,8 +127,10 @@ type FriendTouchFriendView struct {
 	BoughtCount          int32                  `protobuf:"varint,9,opt,name=bought_count,json=boughtCount,proto3" json:"bought_count,omitempty"`
 	QuotaObserved        bool                   `protobuf:"varint,10,opt,name=quota_observed,json=quotaObserved,proto3" json:"quota_observed,omitempty"`
 	AvailabilityObserved bool                   `protobuf:"varint,11,opt,name=availability_observed,json=availabilityObserved,proto3" json:"availability_observed,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// The daemon always skips ordinary and elf picks for this game role.
+	FixedPickExcluded bool `protobuf:"varint,12,opt,name=fixed_pick_excluded,json=fixedPickExcluded,proto3" json:"fixed_pick_excluded,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *FriendTouchFriendView) Reset() {
@@ -234,6 +236,13 @@ func (x *FriendTouchFriendView) GetQuotaObserved() bool {
 func (x *FriendTouchFriendView) GetAvailabilityObserved() bool {
 	if x != nil {
 		return x.AvailabilityObserved
+	}
+	return false
+}
+
+func (x *FriendTouchFriendView) GetFixedPickExcluded() bool {
+	if x != nil {
+		return x.FixedPickExcluded
 	}
 	return false
 }
@@ -501,7 +510,7 @@ const file_mygardenworld_v1_workspace_garden_proto_rawDesc = "" +
 	"\x05lands\x18\x04 \x03(\v2\x1a.mygardenworld.v1.LandViewR\x05lands\x12R\n" +
 	"\x11plantable_flowers\x18\x05 \x03(\v2%.mygardenworld.v1.PlantableFlowerViewR\x10plantableFlowers\x12Y\n" +
 	"\x14friend_touch_friends\x18\x06 \x03(\v2'.mygardenworld.v1.FriendTouchFriendViewR\x12friendTouchFriends\x12A\n" +
-	"\x1dfriend_touch_friends_observed\x18\a \x01(\bR\x1afriendTouchFriendsObserved\"\x89\x03\n" +
+	"\x1dfriend_touch_friends_observed\x18\a \x01(\bR\x1afriendTouchFriendsObserved\"\xb9\x03\n" +
 	"\x15FriendTouchFriendView\x12\x10\n" +
 	"\x03uid\x18\x01 \x01(\x03R\x03uid\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12!\n" +
@@ -515,7 +524,8 @@ const file_mygardenworld_v1_workspace_garden_proto_rawDesc = "" +
 	"\fbought_count\x18\t \x01(\x05R\vboughtCount\x12%\n" +
 	"\x0equota_observed\x18\n" +
 	" \x01(\bR\rquotaObserved\x123\n" +
-	"\x15availability_observed\x18\v \x01(\bR\x14availabilityObserved\"\xaa\x03\n" +
+	"\x15availability_observed\x18\v \x01(\bR\x14availabilityObserved\x12.\n" +
+	"\x13fixed_pick_excluded\x18\f \x01(\bR\x11fixedPickExcluded\"\xaa\x03\n" +
 	"\bLandView\x12\x17\n" +
 	"\aland_id\x18\x01 \x01(\x05R\x06landId\x12\x1b\n" +
 	"\tflower_id\x18\x02 \x01(\x05R\bflowerId\x12\x14\n" +

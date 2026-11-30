@@ -154,7 +154,7 @@
 //
 // Automatic labor hiring uses only observed ticket-gated state:
 //
-//	24.1[]       friend relations; a full 24.0+24.1 replaces, relation-only deltas merge
+//	24.1[]       owner-scoped friend relations; 24.0.0 identifies the owner of a full roster
 //	28.5[]       opponent summaries keyed by exact int64 UID; IOppt.lvl is field 4
 //	115.1.5      enemy UID -> event timestamp (incremental map; null entry deletes)
 //	115.5        candidate UID -> last/current labor end timestamp (incremental subset)
@@ -195,7 +195,7 @@
 //
 //	24.0.9        relation reset timestamp used for the daily purchase map
 //	24.0.104      friend UID -> extra attempts already bought today
-//	24.1[]        authoritative friend relationships
+//	24.1[]        full own roster: (self, peer), (peer, self), or (peer, peer); only explicit self links merge as deltas after that roster
 //	110.1.<uid>.0 isSteal; nonzero means the friend currently exposes a pick opportunity
 //	111.0.1       friend UID -> attempts already used today
 //	111.0.3       daily reset timestamp for the used-attempt map
@@ -207,9 +207,13 @@
 // item 1305 is the friendship coin used by frdExt.buyStealCnt. The runner
 // validates friendship membership, current-day used/bought maps, recent
 // isSteal state, inventory cost, and the exact land again immediately before
-// mutation. Unknown or stale state is a hard stop. The observed request field
-// stealElves exists, but flower-elf availability and success deltas are not yet
-// live-verified, so automation always sends stealElves=0.
+// mutation. Ordinary flower picking checks the entire visited garden before
+// picking or buying an attempt. An elf or an elf-pick record on any plot
+// excludes that friend. The designated-friend elf policy can send stealElves=1
+// only while ordinary flower picking is disabled.
+// A successful enterFrdSteal can return an empty delta while the last used
+// counter still belongs to yesterday. Defer verification until a later retry
+// or current-day evidence from login, lazySync, or another state update.
 //
 // # Cyclic Note Activity (Namespace 23)
 //
@@ -346,9 +350,9 @@
 //	"3" = harvestCount
 //	"4" = stealUids (players who already picked this plot)
 //	"5" = nextTimeMs (regrow completion timestamp)
-//	"6" = elvesId (observed schema; automatic elf picking is unsupported)
+//	"6" = elvesId (flower elf on this plot)
 //	"7" = plantTimeMs (last state change)
-//	"8" = elvesStealUids (observed schema; automatic elf picking is unsupported)
+//	"8" = elvesStealUids (players who already picked the elf)
 //
 // # Cultivation State (Namespace 101)
 //
@@ -514,7 +518,7 @@
 //	oppt.getDetailOppts  {uids:[uid],extKeys:[1]}  → {28}
 //	frdExt.getFrdOtherInfoByUids {uids:[uid],steal:1} → {110}
 //	frdExt.buyStealCnt   {frdUid,buyCnt:1}        → {7,24,...}       costs c_frd.$pickAddCost item 1305
-//	frdSteal.enterFrdSteal {point:[22,deviceFingerprint]} → {111,...}
+//	frdSteal.enterFrdSteal {point:[22,deviceFingerprint]} → {} or a state delta
 //	frdHome.getFrdHomeInfo {frdUid}              → {133,...}
 //	frdSteal.steal      {frdUid,landId,stealElves:0|1} → {7,111,...}; 1 requests an elf, but confirm the elf counter/UID/inventory delta
 //	pearl.getHireStateByUids {uids:[uid]}          → {115.5}

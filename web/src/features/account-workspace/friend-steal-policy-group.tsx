@@ -47,7 +47,7 @@ export default function FriendStealPolicyGroup({
   return (
     <PolicyGroup title="好友摸花" icon={<Users />}>
       <p className="rounded-md border border-border/70 bg-muted/30 px-3 py-2 text-xs leading-5 text-muted-foreground">
-        本组设置只控制普通鲜花摸取。指定好友花灵摸取在“花灵种植与协助”中单独开启，并共用好友摸花次数。
+        标记为「固定跳过」的好友，普通花和花灵都不摸，也不兑换次数。对其他好友，自动摸花只要发现一块地带花灵，就跳过整个花园。
       </p>
       <div className="grid gap-2">
         <ToggleRow

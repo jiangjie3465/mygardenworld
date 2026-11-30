@@ -13,6 +13,7 @@ import (
 // coherent public snapshot during the staged architecture transition.
 
 type sessionRuntimeState struct {
+	startupFriendQuota       friendQuotaShape
 	client                   *babigame.Client
 	httpc                    *babigame.HTTPClient
 	session                  *babigame.Session

@@ -1,13 +1,124 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/SilkageNet/mygardenworld/internal/automation"
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
+	"github.com/SilkageNet/mygardenworld/internal/state"
 )
+
+// A successful verification can acknowledge the request without supplying the
+// current day's counters. Back off only the verification RPC. A later state
+// update can make the next garden visit or pick runnable immediately.
+func (r *Runner) deferFriendQuotaVerification(result operationResult, view state.FriendTouchView) {
+	const reason = "服务端已应答，今日摸花次数仍未同步"
+	op := result.op
+	cd := r.setSideOperationCooldown(op, result.finishedAt, nil, reason, 0)
+	r.mu.RLock()
+	startup := r.startupFriendQuota
+	r.mu.RUnlock()
+	evidence, _ := json.Marshal(map[string]any{
+		"rpc": op.Kind, "cooldownUntilMs": cd.Until.UnixMilli(),
+		"verificationReply": summarizeFriendQuota(result.raw), "startupReply": startup,
+		"usedObserved": view.StealObserved, "usedResetDate": friendQuotaDate(view.StealRTimeMs),
+		"purchasesObserved": view.StealCntBuyObserved, "purchaseResetDate": friendQuotaDate(view.StealCntBuyRTimeMs),
+	})
+	r.emit(Event{
+		Kind: "operation_deferred", Category: op.Category, Domain: op.Domain, Action: "blocked",
+		Label: operationEventLabel(op), Level: "warn", PayloadJSON: string(evidence),
+		Message: fmt.Sprintf("%s，%d 分钟后重试。期间收到今日次数即可继续。", reason, int(cd.Until.Sub(result.finishedAt)/time.Minute)),
+	})
+}
+
+type friendQuotaShape struct {
+	Source   string `json:"source,omitempty"`
+	NS       string `json:"111"`
+	Record   string `json:"111.0"`
+	UsedMap  string `json:"111.0.1"`
+	DateMap  string `json:"111.0.2"`
+	Reset    string `json:"111.0.3"`
+	ResetDay string `json:"resetDay,omitempty"`
+}
+
+// Only retain structure from the counter namespace. The surrounding payload
+// can contain credentials, profiles and friend UIDs.
+func summarizeFriendQuota(raw json.RawMessage) friendQuotaShape {
+	var envelope struct {
+		Namespace json.RawMessage `json:"111"`
+	}
+	_ = json.Unmarshal(raw, &envelope)
+	var ns any
+	reply := map[string]any{}
+	decoder := json.NewDecoder(bytes.NewReader(envelope.Namespace))
+	decoder.UseNumber()
+	if decoder.Decode(&ns) == nil {
+		reply["111"] = ns
+	}
+	nsFields, _ := ns.(map[string]any)
+	counters, _ := nsFields["0"].(map[string]any)
+	var reset json.Number
+	switch v := counters["3"].(type) {
+	case json.Number:
+		reset = v
+	case string:
+		reset = json.Number(v)
+	}
+	ms, _ := reset.Int64()
+	return friendQuotaShape{
+		NS: quotaFieldShape(reply, "111"), Record: quotaFieldShape(nsFields, "0"),
+		UsedMap: quotaFieldShape(counters, "1"), DateMap: quotaFieldShape(counters, "2"),
+		Reset: quotaFieldShape(counters, "3"), ResetDay: friendQuotaDate(ms),
+	}
+}
+
+func (r *Runner) observeStartupFriendQuota(source string, raw json.RawMessage) {
+	shape := summarizeFriendQuota(raw)
+	shape.Source = source
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// An empty lazy sync must not erase a counter record delivered at login.
+	// A new login, even an empty one, begins a new observation window.
+	if source != clientproto.RPCUsrLazySync.String() || shape.Record != "missing" || r.startupFriendQuota.Record == "missing" || r.startupFriendQuota.Source == "" {
+		r.startupFriendQuota = shape
+	}
+}
+
+func quotaFieldShape(fields map[string]any, key string) string {
+	value, ok := fields[key]
+	if !ok {
+		return "missing"
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		return fmt.Sprintf("object(%d)", len(v))
+	case []any:
+		return fmt.Sprintf("array(%d)", len(v))
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case json.Number:
+		return "number"
+	default:
+		return "boolean"
+	}
+}
+
+func friendQuotaDate(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	date := time.UnixMilli(ms).In(time.FixedZone("Asia/Shanghai", 8*60*60))
+	if date.Year() < 1970 || date.Year() > 2100 {
+		return "out_of_range"
+	}
+	return date.Format(time.DateOnly)
+}
 
 func friendTouchOtherInfoRequest(op *automation.PlannedOp) (clientproto.FrdExtGetFrdOtherInfoByUidsRequest, error) {
 	if err := validateFriendTouchSyncOperation(op, true); err != nil {

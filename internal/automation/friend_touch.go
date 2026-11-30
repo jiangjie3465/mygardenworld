@@ -24,6 +24,18 @@ type friendTouchTarget struct {
 	Count int32
 }
 
+// FixedFriendTouchExclusion returns the display name of a role excluded from
+// all flower and elf picking, even when an account explicitly selects it.
+func FixedFriendTouchExclusion(uid int64) string {
+	switch uid {
+	case 75485026103424:
+		return "s3424.榴莲千层"
+	case 49828537102482:
+		return "s2482.顾依萱"
+	}
+	return ""
+}
+
 func friendTouchOperations(s *state.State, policy *pb.FriendStealPolicy, now time.Time) []PlannedOp {
 	if policy == nil || !policy.GetEnabled() {
 		return nil
@@ -62,7 +74,7 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 	if len(profileUIDs) > 0 {
 		return friendTouchSyncOp(clientproto.RPCOpptGetDetailOppts.String(), goal, "profile", "摸花目标好友名称未同步", firstUIDs(profileUIDs), friendTouchPriority+5), true
 	}
-	if !friendTouchStealMapFresh(view, now) {
+	if !FriendTouchStealMapFresh(view, now) {
 		return friendTouchVerificationOp(goal), true
 	}
 	otherUIDs := friendTouchOtherInfoUIDs(view, targets, now)
@@ -70,7 +82,7 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 		return friendTouchSyncOp(clientproto.RPCFrdExtGetFrdOtherInfoByUids.String(), goal, "availability", "好友可摸状态未同步或已过期", firstUIDs(otherUIDs), friendTouchPriority+4), true
 	}
 
-	selection := friendFlowerSelection(policy)
+	selection := FriendFlowerSelection(policy)
 	for _, target := range targets {
 		info := view.OtherInfo[target.UID]
 		if !friendTouchInfoFresh(info.ObservedAt, now) || !info.IsSteal {
@@ -86,6 +98,7 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 			bought = view.StealCntBuyMap[target.UID]
 		}
 		left := cfg.StealMax + bought - stolen
+		var buy PlannedOp
 		if left <= 0 {
 			if !policy.GetAutoBuyTimes() {
 				continue
@@ -93,10 +106,11 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 			if !friendTouchBuyMapFresh(view, now) {
 				return blockedFriendTouch("今日额外摸花购买次数未同步，拒绝重复消耗友情币"), true
 			}
-			if planned, ok := planFriendTouchBuy(s, policy, cfg, goal, view, target.UID); ok {
-				return planned, true
+			var canBuy bool
+			buy, canBuy = planFriendTouchBuy(s, policy, cfg, goal, view, target.UID)
+			if !canBuy {
+				continue
 			}
-			continue
 		}
 		if s.FriendTouchSkipEnter(target.UID, now) {
 			continue
@@ -107,6 +121,11 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 		landID, ok := state.PickFriendStealLandIDWithSelection(view.VisitLands, s.Inventory(), s.RoleID(), now, selection)
 		if !ok {
 			continue
+		}
+		if left <= 0 {
+			// Only spend a friendship coin once the visited garden has an
+			// eligible ordinary flower for the extra attempt.
+			return buy, true
 		}
 		reason := friendTouchStealReason(friendTouchMode(policy), friendTouchLabel(view, target.UID), target.Count, stolen)
 		planned := friendTouchBaseOp(clientproto.RPCFrdStealSteal.String(), goal, "steal", reason, friendTouchPriority)
@@ -176,7 +195,7 @@ func friendTouchTargets(policy *pb.FriendStealPolicy, view state.FriendTouchView
 			if _, isFriend := friendSet[uid]; !isFriend || count <= 0 {
 				continue
 			}
-			if _, skip := excluded[uid]; skip {
+			if _, skip := excluded[uid]; skip || FixedFriendTouchExclusion(uid) != "" {
 				continue
 			}
 			if count > cfg.StealMax+maxBuy {
@@ -189,7 +208,7 @@ func friendTouchTargets(policy *pb.FriendStealPolicy, view state.FriendTouchView
 			if uid <= 0 {
 				continue
 			}
-			if _, skip := excluded[uid]; skip {
+			if _, skip := excluded[uid]; skip || FixedFriendTouchExclusion(uid) != "" {
 				continue
 			}
 			count := cfg.StealMax
@@ -205,7 +224,8 @@ func friendTouchTargets(policy *pb.FriendStealPolicy, view state.FriendTouchView
 	return out
 }
 
-func friendFlowerSelection(policy *pb.FriendStealPolicy) state.FriendStealSelection {
+// FriendFlowerSelection returns the flower filter for ordinary friend picks.
+func FriendFlowerSelection(policy *pb.FriendStealPolicy) state.FriendStealSelection {
 	selection := state.FriendStealSelection{}
 	if policy == nil {
 		return selection
@@ -273,7 +293,8 @@ func firstUIDs(uids []int64) []int64 {
 	return append([]int64(nil), uids...)
 }
 
-func friendTouchStealMapFresh(view state.FriendTouchView, now time.Time) bool {
+// FriendTouchStealMapFresh reports whether the server supplied today's used-attempt state.
+func FriendTouchStealMapFresh(view state.FriendTouchView, now time.Time) bool {
 	return view.StealObserved && view.StealRTimeMs > 0 && calendarDayID(now) == calendarDayID(time.UnixMilli(view.StealRTimeMs))
 }
 

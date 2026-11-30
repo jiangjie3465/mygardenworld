@@ -29,6 +29,14 @@ func TestFriendElvesStealOptInAndSendTimeValidation(t *testing.T) {
 	if err := ValidateFriendStealElvesMutation(s, plant, &op, time.Now()); err != nil {
 		t.Fatalf("preflight: %v", err)
 	}
+	plant.FriendSteal = &pb.FriendStealPolicy{Enabled: true}
+	if queued, ok := PlanOneFriendStealElves(s, plant, time.Now()); ok {
+		t.Fatalf("ordinary picking is enabled but planned a designated-friend elf operation: %+v", queued)
+	}
+	if err := ValidateFriendStealElvesMutation(s, plant, &op, time.Now()); err == nil {
+		t.Fatal("queued elf pick passed after ordinary picking was enabled")
+	}
+	plant.FriendSteal.Enabled = false
 	s.MarkFriendStealElvesLandUnavailable(2001, 21)
 	if err := ValidateFriendStealElvesMutation(s, plant, &op, time.Now()); err == nil {
 		t.Fatal("sticky skipped land passed preflight")

@@ -192,9 +192,9 @@ type assetState struct {
 	pearlDrawCount           int32
 	pearlDrawRaw             json.RawMessage
 	pearlObserved            bool
-	pearlFriendRelations     map[string]pearlFriendRelation
-	pearlFriendOrder         []string
-	pearlFriendsObserved     bool
+	pearlFriends             map[int64]struct{}
+	pearlFriendOrder         []int64
+	pearlFriendOwner         int64
 	pearlProfiles            map[int64]*PearlCandidateProfile
 	pearlHireStates          map[int64]*PearlCandidateHireState
 	pearlRecommendUIDs       []int64

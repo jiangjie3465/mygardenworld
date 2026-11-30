@@ -101,7 +101,8 @@ fun GardenTab(workspace: WorkspaceUiState, policy: Policy?, catalog: Catalog) {
                 else friends.forEach { friend ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(friend.name.ifBlank { friend.uid.toString() }, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Badge(if (friend.quotaObserved) "剩余 ${friend.stealLeft}/${friend.stealMax}" else "未同步", if (friend.canSteal) BadgeTone.PRIMARY else BadgeTone.NEUTRAL)
+                        if (friend.fixedPickExcluded) Badge("固定跳过", modifier = Modifier.padding(end = 4.dp))
+                        Badge(if (friend.quotaObserved) "剩余 ${friend.stealLeft}/${friend.stealMax}" else "未同步", if (friend.canSteal && !friend.fixedPickExcluded) BadgeTone.PRIMARY else BadgeTone.NEUTRAL)
                     }
                 }
             }

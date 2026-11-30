@@ -19,6 +19,7 @@ type fmlExecutionContextKey struct{}
 func (r *Runner) applyStartupLazySync(v json.RawMessage, err error) {
 	before := r.state.FmlBuild()
 	if err == nil {
+		r.observeStartupFriendQuota(clientproto.RPCUsrLazySync.String(), v)
 		r.state.ApplyV(v)
 		r.state.FinalizeFmlMembershipSnapshot()
 	} else {

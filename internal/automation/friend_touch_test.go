@@ -39,6 +39,34 @@ func TestFriendTouchPlansStealAfterSync(t *testing.T) {
 	}
 }
 
+func TestFriendTouchSkipsWholeElfGardenAndKeepsLooking(t *testing.T) {
+	const elf = `{"0":23002,"1":3,"2":1,"6":110132}`
+	const ordinary = `{"0":23001,"1":3,"2":1}`
+	for _, tc := range []struct {
+		name     string
+		lands    string
+		wantKind string
+		wantUID  int64
+		wantLand int32
+	}{
+		{"ordinary garden", `"12":` + ordinary, clientproto.RPCFrdStealSteal.String(), 2001, 12},
+		{"mixed garden", `"11":` + elf + `,"12":` + ordinary, clientproto.RPCFrdHomeGetFrdHomeInfo.String(), 2002, 0},
+		{"elf-only garden", `"11":` + elf, clientproto.RPCFrdHomeGetFrdHomeInfo.String(), 2002, 0},
+		{"previously picked elf", `"11":{"0":23001,"1":3,"2":1,"8":[999]}`, clientproto.RPCFrdHomeGetFrdHomeInfo.String(), 2002, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			now := applyFriendTouchFixture(s, []int64{2001, 2002}, map[int64]bool{2001: true, 2002: true}, nil)
+			s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{` + tc.lands + `}}}}`))
+			policy := &pb.FriendStealPolicy{Enabled: true, Mode: pb.SelectionMode_SELECTION_MODE_SPECIFIC, FlowerIds: []int32{23001}}
+			op, ok := PlanOneFriendTouch(s, policy, now)
+			if !ok || op.Kind != tc.wantKind || op.TargetUID != tc.wantUID || op.TargetID != tc.wantLand {
+				t.Fatalf("got %+v ok=%v, want %s uid=%d land=%d", op, ok, tc.wantKind, tc.wantUID, tc.wantLand)
+			}
+		})
+	}
+}
+
 func TestFriendTouchSyncsFriendsFirst(t *testing.T) {
 	s := state.New()
 	now := time.Now()
@@ -128,6 +156,40 @@ func TestFriendTouchSpecificRespectsExclude(t *testing.T) {
 	}
 }
 
+func TestFriendPickingFixedExclusions(t *testing.T) {
+	const durian, gu, other int64 = 75485026103424, 49828537102482, 95389933104247
+	for _, tc := range []struct {
+		name    string
+		mode    pb.SelectionMode
+		friends []int64
+		visit   int64
+		wantUID int64
+	}{
+		{"all skips durian with mature flowers", pb.SelectionMode_SELECTION_MODE_ALL, []int64{durian}, durian, 0},
+		{"saved selection skips gu with mature flowers", pb.SelectionMode_SELECTION_MODE_SPECIFIC, []int64{gu}, gu, 0},
+		{"all continues to next friend", pb.SelectionMode_SELECTION_MODE_ALL, []int64{gu, durian, other}, gu, other},
+		{"saved selection continues to next friend", pb.SelectionMode_SELECTION_MODE_SPECIFIC, []int64{gu, durian, other}, durian, other},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			now := applyFriendTouchFixture(s, tc.friends, map[int64]bool{gu: true, durian: true, other: true}, nil)
+			s.ApplyV([]byte(`{"133":{"0":{"0":` + formatInt(tc.visit) + `,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+			policy := &pb.FriendStealPolicy{Enabled: true, FriendMode: tc.mode, FriendCounts: map[int64]int32{gu: 11, durian: 11, other: 11}, AutoBuyTimes: true}
+			op, ok := PlanOneFriendTouch(s, policy, now)
+			if ok != (tc.wantUID != 0) || op.TargetUID != tc.wantUID || ok && op.Kind != clientproto.RPCFrdHomeGetFrdHomeInfo.String() {
+				t.Fatalf("ordinary picker: got %+v ok=%v, want next friend %d", op, ok, tc.wantUID)
+			}
+
+			s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23331,"1":3,"6":110132,"8":[]}}}}`))
+			plant := &pb.PlantPolicy{ElvesPlant: &pb.ElvesPlantPolicy{StealFriendElvesEnabled: true, FriendUids: tc.friends}}
+			op, ok = PlanOneFriendStealElves(s, plant, now)
+			if ok != (tc.wantUID != 0) || op.TargetUID != tc.wantUID || ok && op.Kind != clientproto.RPCFrdHomeGetFrdHomeInfo.String() {
+				t.Fatalf("independent elf picker: got %+v ok=%v, want next friend %d", op, ok, tc.wantUID)
+			}
+		})
+	}
+}
+
 func TestFriendTouchSkipsNonStealableFriend(t *testing.T) {
 	s := state.New()
 	policy := &pb.FriendStealPolicy{
@@ -191,11 +253,23 @@ func TestFriendTouchAutoBuyIsReachableAndCostsFriendCoin(t *testing.T) {
 	s.ApplyV([]byte(`{"7":{"0":{"0":100,"32":{"1305":5}}}}`))
 
 	op, ok := PlanOneFriendTouch(s, policy, now)
+	if !ok || op.Kind != clientproto.RPCFrdHomeGetFrdHomeInfo.String() || op.TargetUID != 2001 {
+		t.Fatalf("want fresh garden before buying an attempt, got %+v ok=%v", op, ok)
+	}
+	s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+	op, ok = PlanOneFriendTouch(s, policy, now)
 	if !ok || op.Kind != clientproto.RPCFrdExtBuyStealCnt.String() {
 		t.Fatalf("want reachable buyStealCnt, got %+v ok=%v", op, ok)
 	}
 	if op.TargetUID != 2001 || op.Count != 1 || op.ItemCost[state.FriendCoinItemID()] != 1 || op.DiamondCost != 0 {
 		t.Fatalf("unsafe buy operation: %+v", op)
+	}
+	s.ApplyV([]byte(`{"111":{"2":{"12":{"0":23002,"1":1,"2":1,"6":110132}}}}`))
+	if err := ValidateFriendTouchMutation(s, policy, &op, now); err == nil {
+		t.Fatal("queued purchase should fail preflight when another plot grows an elf")
+	}
+	if op, ok := PlanOneFriendTouch(s, policy, now); ok {
+		t.Fatalf("buying an attempt for a mixed garden: %+v", op)
 	}
 }
 
@@ -235,21 +309,27 @@ func TestFriendTouchElvesFailsClosed(t *testing.T) {
 }
 
 func TestValidateFriendTouchMutationRejectsChangedLand(t *testing.T) {
-	s := state.New()
-	policy := &pb.FriendStealPolicy{
-		Enabled:      true,
-		FriendMode:   pb.SelectionMode_SELECTION_MODE_SPECIFIC,
-		FriendCounts: map[int64]int32{2001: 1},
-	}
-	now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: 0})
-	s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
-	op, ok := PlanOneFriendTouch(s, policy, now)
-	if !ok || op.Kind != clientproto.RPCFrdStealSteal.String() {
-		t.Fatalf("want queued steal, got %+v ok=%v", op, ok)
-	}
-	s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23001,"1":3,"4":[100]}}}}`))
-	if err := ValidateFriendTouchMutation(s, policy, &op, now); err == nil {
-		t.Fatal("stale queued land should fail preflight")
+	for _, tc := range []struct {
+		name    string
+		changed string
+	}{
+		{"already picked", `{"0":23001,"1":3,"2":1,"4":[100]}`},
+		{"elf appeared", `{"0":23001,"1":3,"2":1,"6":110132}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			policy := &pb.FriendStealPolicy{Enabled: true}
+			now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, nil)
+			s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+			op, ok := PlanOneFriendTouch(s, policy, now)
+			if !ok || op.Kind != clientproto.RPCFrdStealSteal.String() {
+				t.Fatalf("want queued steal, got %+v ok=%v", op, ok)
+			}
+			s.ApplyV([]byte(`{"111":{"2":{"11":` + tc.changed + `}}}`))
+			if err := ValidateFriendTouchMutation(s, policy, &op, now); err == nil {
+				t.Fatal("stale queued land should fail preflight")
+			}
+		})
 	}
 }
 

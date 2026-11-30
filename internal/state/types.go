@@ -36,6 +36,10 @@ type LandView struct {
 	// (including the empty-after-harvest state). Distinguishes "land we have
 	// never seen" from "land we know is empty and ready to plant".
 	Observed bool `json:"observed,omitempty"`
+
+	// A sparse friend-land update can omit the elf fields for the same crop.
+	// Keep that crop out of ordinary picks until the next full visit or replant.
+	friendElfSeen bool
 }
 
 // IsPlanted returns true when a flower id is set on the land.

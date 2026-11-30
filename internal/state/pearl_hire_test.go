@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -62,6 +63,53 @@ func TestPearlHireSparseStateAndStrictUIDs(t *testing.T) {
 	s.ApplyV(json.RawMessage(`{"24":{"0":{"0":9001},"1":[{"0":"9223372036854775808","1":9001}]}}`))
 	if got := s.PearlHire().FriendUIDs; !reflect.DeepEqual(got, before) {
 		t.Fatalf("overflow UID changed friends: %v", got)
+	}
+}
+
+func TestFriendRosterOwnershipAndCompactPeers(t *testing.T) {
+	const own = `{"7":{"0":{"0":100}}}`
+	const full = `{"24":{"0":{"0":100},"1":[{"0":200,"1":200},{"0":100,"1":300},{"0":400,"1":100},{"0":100,"1":200},{"0":200,"1":200},{"0":300,"1":300},{"0":500,"1":600},{"0":100,"1":100}]}}`
+	const foreign = `{"24":{"0":{"0":999},"1":[{"0":700,"1":700},{"0":100,"1":800}]}}`
+	const sparse = `{"24":{"1":[{"0":700,"1":700},{"0":800,"1":900},{"0":100,"1":500},{"0":100,"1":100}]}}`
+	const replace = `{"24":{"0":{"0":100},"1":[{"0":600,"1":600}]}}`
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		known  bool
+		want   []int64
+	}{
+		{"full retains distinct friends in wire order", []string{own, full}, true, []int64{200, 300, 400}},
+		{"missing owner cannot become a roster after identity", []string{`{"24":{"0":{},"1":[{"0":200,"1":200},{"0":100,"1":300}]}}`, own}, false, nil},
+		{"preidentity sparse rows do not become friends", []string{sparse, own}, false, nil},
+		{"unbound full waits for role", []string{full}, false, nil},
+		{"role arrives after own full", []string{full, own}, true, []int64{200, 300, 400}},
+		{"role arrives after another owner's full", []string{foreign, own}, false, nil},
+		{"wrong owner cannot overwrite roster", []string{own, full, foreign}, true, []int64{200, 300, 400}},
+		{"owned full replaces foreign pending snapshot", []string{foreign, own, full}, true, []int64{200, 300, 400}},
+		{"unowned sparse ignored", []string{own, sparse}, false, nil},
+		{"sparse never introduces compact rows", []string{own, full, sparse, sparse}, true, []int64{200, 300, 400, 500}},
+		{"full replaces compact and explicit peers", []string{own, full, sparse, replace}, true, []int64{600}},
+		{"empty replacement clears friends", []string{own, full, `{"24":{"0":{"0":100},"1":[]}}`}, true, nil},
+		{"malformed replacement does not partially apply", []string{own, full, `{"24":{"0":{"0":100},"1":[{"0":800,"1":800},{"0":2.5,"1":100}]}}`}, true, []int64{200, 300, 400}},
+		{"reset requires new full", []string{own, full, "reset", sparse}, false, nil},
+		{"next session does not inherit compact friends", []string{own, full, "reset", replace}, true, []int64{600}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			for _, frame := range tc.frames {
+				if frame == "reset" {
+					s.ResetPearlHireObservations()
+				} else {
+					s.ApplyV(json.RawMessage(frame))
+				}
+			}
+			hire := s.PearlHire()
+			touch := s.FriendTouch(time.Now())
+			if hire.FriendsObserved != tc.known || touch.FriendsObserved != tc.known ||
+				!slices.Equal(hire.FriendUIDs, tc.want) || !slices.Equal(touch.FriendUIDs, tc.want) {
+				t.Fatalf("hire=%v/%v touch=%v/%v, want %v/%v", hire.FriendUIDs, hire.FriendsObserved, touch.FriendUIDs, touch.FriendsObserved, tc.want, tc.known)
+			}
+		})
 	}
 }
 

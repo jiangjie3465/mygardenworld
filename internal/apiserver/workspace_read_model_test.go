@@ -18,6 +18,35 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+func TestFriendTouchFriendsProtoFixedPickExcluded(t *testing.T) {
+	for _, tc := range []struct {
+		uid      int64
+		name     string
+		canSteal bool
+		excluded bool
+	}{
+		{75485026103424, "改名后的好友", true, true},
+		{49828537102482, "", true, true},
+		{4247, "榴莲千层", true, false},
+		{4248, "顾依萱", false, false},
+	} {
+		t.Run(fmt.Sprint(tc.uid), func(t *testing.T) {
+			got := friendTouchFriendsProto([]state.FriendTouchFriendView{{
+				UID: tc.uid, Name: tc.name, CanSteal: tc.canSteal,
+				StealLeft: 2, AvailabilityObserved: true,
+			}})
+			if len(got) != 1 {
+				t.Fatalf("expected one friend in the roster, got %d", len(got))
+			}
+			friend := got[0]
+			if friend.Uid != tc.uid || friend.Name != tc.name || friend.FixedPickExcluded != tc.excluded ||
+				friend.CanSteal != (tc.canSteal && !tc.excluded) || friend.StealLeft != 2 || !friend.AvailabilityObserved {
+				t.Fatalf("unexpected workspace friend: %v", friend)
+			}
+		})
+	}
+}
+
 func TestWorkspaceReadySourcesCapabilitiesAndStatuses(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "garden.db"))

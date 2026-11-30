@@ -108,7 +108,6 @@ func New() *State {
 	s.shopCultivateCosts = make(map[int32]ItemCount)
 	s.shopCultivateBought = make(map[int32]int32)
 	s.pearlPlaces = make(map[int32]*PearlPlaceView)
-	s.pearlFriendRelations = make(map[string]pearlFriendRelation)
 	s.pearlProfiles = make(map[int64]*PearlCandidateProfile)
 	s.pearlHireStates = make(map[int64]*PearlCandidateHireState)
 	s.pearlEnemies = make(map[int64]int64)

@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -10,6 +11,38 @@ import (
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
 	"github.com/SilkageNet/mygardenworld/internal/state"
 )
+
+type resourceRecheckKey struct{}
+
+const friendTouchRevisitDelay = 5 * time.Minute
+
+func isFriendPickingTargetOperation(op *automation.PlannedOp) bool {
+	switch op.Kind {
+	case clientproto.RPCFrdStealSteal.String(), clientproto.RPCFrdExtBuyStealCnt.String():
+		return true
+	case clientproto.RPCFrdHomeGetFrdHomeInfo.String():
+		return op.FeatureID == "plant.friend_steal" || op.FeatureID == "plant.friend_steal_elves"
+	}
+	return false
+}
+
+func friendGardenElfSkipReason(view state.FriendTouchView, uid int64) string {
+	if view.VisitUID == uid && view.VisitObservedAtMs > 0 && state.FriendGardenHasElf(view.VisitLands) {
+		return fmt.Sprintf("好友%s的花园有花灵，已跳过整位好友", view.Profiles[uid].Name)
+	}
+	return ""
+}
+
+func (r *Runner) recheckResourcesBeforeSend(ctx context.Context, name string) error {
+	op, _ := ctx.Value(resourceRecheckKey{}).(*automation.PlannedOp)
+	if op == nil || name != op.Kind {
+		return nil
+	}
+	if scheduled, _ := ctx.Value(scheduledOperationKey{}).(bool); scheduled && !r.Policy().GetAutomationEnabled() {
+		return fmt.Errorf("自动化已暂停，取消尚未发送的操作")
+	}
+	return r.checkOperationResources(op, time.Now())
+}
 
 func isFriendStealElvesUnavailableError(op *automation.PlannedOp, err error) bool {
 	if op == nil || err == nil || op.Kind != clientproto.RPCFrdStealSteal.String() || op.Action != "steal_elves" {
@@ -49,6 +82,11 @@ func runnablePlannedOp(op automation.PlannedOp) bool {
 func (r *Runner) checkOperationResources(op *automation.PlannedOp, now time.Time) error {
 	if op == nil {
 		return nil
+	}
+	if isFriendPickingTargetOperation(op) {
+		if name := automation.FixedFriendTouchExclusion(op.TargetUID); name != "" {
+			return fmt.Errorf("好友 %s 已固定跳过摸花", name)
+		}
 	}
 	if err := r.validateCyclicNoteDrive(op, now); err != nil {
 		return err
@@ -105,6 +143,12 @@ func (r *Runner) checkOperationResources(op *automation.PlannedOp, now time.Time
 			break
 		}
 		if err := automation.ValidateFriendTouchMutation(r.state, r.Policy().GetPlant().GetFriendSteal(), op, now); err != nil {
+			// An elf may have appeared after the visit ACK, while the pick or
+			// purchase was paced. Advance directly to the next friend.
+			if reason := friendGardenElfSkipReason(r.state.FriendTouch(now), op.TargetUID); reason != "" {
+				r.state.MarkFriendTouchSkipEnter(op.TargetUID, now.Add(friendTouchRevisitDelay))
+				return fmt.Errorf("%s", reason)
+			}
 			return err
 		}
 	}

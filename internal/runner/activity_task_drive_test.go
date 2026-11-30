@@ -89,7 +89,7 @@ func TestCyclicNoteDriveRevokedDuringPacing(t *testing.T) {
 				r, op := activityDriveTestRunner(t)
 				r.pacer = newRequestPacer(RequestPacing{})
 				r.pacer.lastRequest = time.Now()
-				ctx := context.WithValue(t.Context(), cyclicNoteDriveContextKey{}, op)
+				ctx := context.WithValue(t.Context(), resourceRecheckKey{}, op)
 				result := make(chan error, 1)
 				go func() { result <- r.beforeGameRPC(ctx, op.Kind) }()
 				synctest.Wait()
@@ -108,7 +108,7 @@ func TestCyclicNoteDriveRevokedDuringPacing(t *testing.T) {
 				if err := <-result; err == nil {
 					t.Fatal("revoked task mutation passed send guard")
 				}
-				if err := r.validateCyclicNoteDriveBeforeSend(ctx, clientproto.RPCUsrLazySync.String()); err != nil {
+				if err := r.recheckResourcesBeforeSend(ctx, clientproto.RPCUsrLazySync.String()); err != nil {
 					t.Fatal("confirmation read was blocked", err)
 				}
 			})

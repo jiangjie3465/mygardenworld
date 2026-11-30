@@ -142,8 +142,9 @@ func (r *Runner) executePlannedOp(ctx context.Context, client *babigame.Client, 
 	if op.RaceHoldTaskMsID != 0 {
 		ctx = context.WithValue(ctx, raceHeldOperationKey{}, op)
 	}
-	if op.CyclicNoteDrive != nil {
-		ctx = context.WithValue(ctx, cyclicNoteDriveContextKey{}, op)
+	// Garden updates can arrive during request pacing, after the initial check.
+	if op.CyclicNoteDrive != nil || isFriendPickingTargetOperation(op) {
+		ctx = context.WithValue(ctx, resourceRecheckKey{}, op)
 	}
 	spec, ok := operationSpecFor(op.Kind)
 	if !ok {

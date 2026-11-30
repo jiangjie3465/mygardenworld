@@ -2,6 +2,7 @@ package com.silkage.mygardenworld.core.protocol
 
 import com.mygardenworld.v1.AccountStatus
 import com.mygardenworld.v1.BasicView
+import com.mygardenworld.v1.FriendTouchFriendView
 import com.mygardenworld.v1.GardenView
 import com.mygardenworld.v1.WorkspaceDomain
 import com.mygardenworld.v1.WorkspacePatch
@@ -12,6 +13,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WorkspaceStateMergerTest {
+    @Test
+    fun gardenPatchesCarryFixedPickExclusionsAlongsideObservedFriendQuota() {
+        val friend = FriendTouchFriendView.newBuilder().setUid(42).setName("测试好友")
+            .setAvailabilityObserved(true).setCanSteal(true).setQuotaObserved(true).setStealLeft(2).setStealMax(3)
+        var state = WorkspaceState.getDefaultInstance()
+        for (excluded in listOf(true, false)) {
+            val garden = GardenView.newBuilder().setFriendTouchFriendsObserved(true)
+                .addFriendTouchFriends(friend.setFixedPickExcluded(excluded))
+            val patch = WorkspacePatch.newBuilder().setRevision(state.revision + 1).setGarden(garden).build()
+            state = WorkspaceStateMerger.apply(state, WorkspacePatch.parseFrom(patch.toByteArray()))
+            val observed = state.garden.friendTouchFriendsList.single()
+            assertEquals(excluded, observed.fixedPickExcluded)
+            assertTrue(observed.canSteal)
+            assertEquals(2, observed.stealLeft)
+        }
+    }
+
     @Test
     fun presentFieldsReplaceAbsentFieldsStayAndClearedDomainsEmpty() {
         val initial = WorkspaceState.newBuilder()

@@ -234,13 +234,15 @@ func friendTouchFriendsProto(friends []state.FriendTouchFriendView) []*pb.Friend
 	}
 	out := make([]*pb.FriendTouchFriendView, 0, len(friends))
 	for _, friend := range friends {
+		excluded := automation.FixedFriendTouchExclusion(friend.UID) != ""
 		out = append(out, &pb.FriendTouchFriendView{
 			Uid:                  friend.UID,
 			Name:                 friend.Name,
 			StolenCount:          friend.StolenCount,
 			StealMax:             friend.StealMax,
 			StealLeft:            friend.StealLeft,
-			CanSteal:             friend.CanSteal,
+			CanSteal:             friend.CanSteal && !excluded,
+			FixedPickExcluded:    excluded,
 			ProfileObserved:      friend.ProfileObserved,
 			BaseStealMax:         friend.BaseStealMax,
 			BoughtCount:          friend.BoughtCount,

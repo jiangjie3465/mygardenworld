@@ -108,14 +108,36 @@ func TestPickFriendStealLandIDRespectsOwnerReserve(t *testing.T) {
 	}
 }
 
-func TestPickFriendStealLandIDSkipsFlowerElfPlot(t *testing.T) {
-	lands := map[int32]LandView{
-		11: {FlowerID: 23001, State: 3, Lvl: 1, ElvesID: 7001},
-		12: {FlowerID: 23002, State: 3, Lvl: 1},
-	}
-	landID, ok := PickFriendStealLandID(lands, nil, 100, time.Now())
-	if !ok || landID != 12 {
-		t.Fatalf("land=%d ok=%v, want ordinary flower land 12", landID, ok)
+func TestPickFriendStealLandIDChecksWholeGarden(t *testing.T) {
+	const ordinaryLand = `{"0":23001,"1":3,"2":1}`
+	for _, tc := range []struct {
+		name string
+		land string
+		want int32
+	}{
+		{"omitted elf fields", ordinaryLand, 11},
+		{"explicitly no elf", `{"0":23001,"1":3,"2":1,"6":0,"8":[]}`, 11},
+		{"zero elf fields", `{"0":23001,"1":3,"2":1,"6":0,"8":0}`, 11},
+		{"null elf fields", `{"0":23001,"1":3,"2":1,"6":null,"8":null}`, 11},
+		{"elf present", `{"0":23001,"1":3,"2":1,"6":7001}`, 0},
+		{"elf on growing plot", `{"0":23001,"1":2,"2":1,"6":7001}`, 0},
+		{"elf on depleted plot", `{"0":23001,"1":3,"2":1,"4":[100],"6":7001}`, 0},
+		{"elf already picked", `{"0":23001,"1":3,"2":1,"6":7001,"8":[999]}`, 0},
+		{"elf history after ID clears", `{"0":23001,"1":3,"2":1,"6":0,"8":[999]}`, 0},
+		{"unreadable elf id", `{"0":23001,"1":3,"2":1,"6":"?"}`, 0},
+		{"unreadable elf history", `{"0":23001,"1":3,"2":1,"8":[null]}`, 0},
+		{"removed land", `null`, 12},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			s.ApplyV(json.RawMessage(`{"133":{"0":{"0":2001,"1":{"11":` + ordinaryLand + `,"12":` + ordinaryLand + `}}}}`))
+			s.ApplyV(json.RawMessage(`{"111":{"2":{"11":` + tc.land + `}}}`))
+			now := time.Now()
+			lands := s.FriendTouch(now).VisitLands
+			if got, ok := PickFriendStealLandID(lands, nil, 100, now); ok != (tc.want > 0) || got != tc.want {
+				t.Fatalf("picked %d, want %d (lands %+v)", got, tc.want, lands)
+			}
+		})
 	}
 }
 
@@ -126,6 +148,78 @@ func TestApplyFrdHomeGarden(t *testing.T) {
 	land := view.VisitLands[11]
 	if view.VisitUID != 2001 || land.FlowerID != 23001 || land.Lvl != 1 || land.ElvesID != 7001 || len(land.ElvesStealUIDs) != 1 || land.ElvesStealUIDs[0] != 999 {
 		t.Fatalf("unexpected frdHome snapshot: uid=%d land=%+v", view.VisitUID, land)
+	}
+}
+
+func TestFriendElfPlotAfterVisitUpdate(t *testing.T) {
+	const elfVisit = `{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1,"6":7001,"7":100}}}}}`
+	for _, tc := range []struct {
+		name   string
+		update string
+		pick   bool
+	}{
+		{"same crop sparse change", `{"111":{"2":{"11":{"0":23001,"1":3,"2":1,"7":100}}}}`, false},
+		{"same crop empty elf fields", `{"111":{"2":{"11":{"0":23001,"1":3,"2":1,"6":null,"8":0}}}}`, false},
+		{"crop age omitted", `{"111":{"2":{"11":{"0":23001,"1":3,"2":1}}}}`, false},
+		{"replanted crop", `{"111":{"2":{"11":{"0":23001,"1":3,"2":1,"7":200}}}}`, true},
+		{"different flower", `{"111":{"2":{"11":{"0":23002,"1":3,"2":1}}}}`, true},
+		{"full visit", `{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			s.ApplyV(json.RawMessage(elfVisit))
+			s.ApplyV(json.RawMessage(tc.update))
+			now := time.Now()
+			lands := s.FriendTouch(now).VisitLands
+			if _, ok := PickFriendStealLandID(lands, nil, 100, now); ok != tc.pick {
+				t.Fatalf("ordinary pick = %v, want %v (lands %+v)", ok, tc.pick, lands)
+			}
+			if _, _, ok := PickFriendStealElvesLand(lands, now); ok {
+				t.Fatal("an old elf ID survived an update omitting it")
+			}
+		})
+	}
+}
+
+func TestFriendLandMalformedUpdateClearsCachedTarget(t *testing.T) {
+	for _, update := range []string{
+		`{"111":{"2":true}}`,
+		`{"111":{"2":{"other":{"6":7001}}}}`,
+		`{"133":null}`,
+		`{"133":{"0":null}}`,
+		`{"133":{"0":{"0":2001}}}`,
+		`{"133":{"0":{"0":2001,"1":null}}}`,
+		`{"133":{"0":{"0":2001,"1":"?"}}}`,
+		`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1},"12":{"6":"?"}}}}}`,
+	} {
+		s := New()
+		s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+		s.ApplyV([]byte(update))
+		s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23001,"1":3,"2":1}}}}`))
+		now := time.Now()
+		view := s.FriendTouch(now)
+		if _, ok := PickFriendStealLandID(view.VisitLands, nil, 100, now); ok || view.VisitObservedAtMs != 0 {
+			t.Fatalf("malformed update %s left previous visit eligible", update)
+		}
+	}
+}
+
+func TestFriendGardenFullObservationExpiresDespiteSparseChanges(t *testing.T) {
+	s := New()
+	s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+	s.frdVisitAtMs = time.Now().Add(-time.Minute).UnixMilli()
+	fullVisit := s.frdVisitAtMs
+	s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23001,"1":3,"2":1},"12":{"6":7001}}}}`))
+	view := s.FriendTouch(time.Now())
+	if view.VisitObservedAtMs != fullVisit || !FriendGardenHasElf(view.VisitLands) {
+		t.Fatalf("sparse update must veto without renewing full observation: %+v", view)
+	}
+
+	s.ResetPearlHireObservations()
+	s.ApplyV([]byte(`{"111":{"2":{"11":{"0":23001,"1":3,"2":1}}}}`))
+	view = s.FriendTouch(time.Now())
+	if view.VisitObservedAtMs != 0 || len(view.VisitLands) != 0 {
+		t.Fatalf("a new session requires its own full garden visit: %+v", view)
 	}
 }
 

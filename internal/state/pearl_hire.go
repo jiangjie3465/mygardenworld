@@ -47,30 +47,43 @@ func (s *State) applyPearlFriendsLocked(raw json.RawMessage) {
 	}
 	rawBase, hasBase := fields["0"]
 	if hasBase {
-		s.applyFrdStealCntBuyLocked(rawBase)
 		var baseFields map[string]json.RawMessage
 		if json.Unmarshal(rawBase, &baseFields) != nil {
 			return
 		}
 		baseUID, validBaseUID := readExactInt64Raw(baseFields["0"])
-		if !validBaseUID || baseUID <= 0 {
+		if !validBaseUID || baseUID <= 0 || (s.roleID > 0 && s.roleID != baseUID) {
 			return
 		}
-	}
-	if s.pearlFriendRelations == nil || hasBase {
-		s.pearlFriendRelations = make(map[string]pearlFriendRelation)
-		s.pearlFriendOrder = nil
+		s.applyFrdStealCntBuyLocked(rawBase)
+		s.pearlFriendOwner = baseUID
+	} else if !s.friendRosterOwnedLocked() {
+		return
 	}
 	if hasBase {
-		s.pearlFriendsObserved = true
+		s.pearlFriends = make(map[int64]struct{}, len(parsed))
+		s.pearlFriendOrder = nil
 	}
 	for _, relation := range parsed {
-		uid0, uid1 := relation.UID0, relation.UID1
-		key := pearlRelationKey(uid0, uid1)
-		if _, exists := s.pearlFriendRelations[key]; !exists {
-			s.pearlFriendOrder = append(s.pearlFriendOrder, key)
+		var peer int64
+		switch {
+		case relation.UID0 == s.pearlFriendOwner:
+			peer = relation.UID1
+		case relation.UID1 == s.pearlFriendOwner:
+			peer = relation.UID0
+		case hasBase && relation.UID0 == relation.UID1:
+			// A complete owner-scoped roster also encodes a friend as (peer, peer).
+			peer = relation.UID0
+		default:
+			continue
 		}
-		s.pearlFriendRelations[key] = pearlFriendRelation{UID0: uid0, UID1: uid1}
+		if peer == s.pearlFriendOwner {
+			continue
+		}
+		if _, found := s.pearlFriends[peer]; !found {
+			s.pearlFriends[peer] = struct{}{}
+			s.pearlFriendOrder = append(s.pearlFriendOrder, peer)
+		}
 	}
 }
 
@@ -251,7 +264,7 @@ func (s *State) PearlHireAt(now time.Time) PearlHireView {
 		NobleEligible:         s.nobleEligibleLocked(),
 		Places:                make(map[int32]PearlPlaceView, len(s.pearlPlaces)),
 		FriendUIDs:            s.pearlFriendUIDsLocked(),
-		FriendsObserved:       s.pearlFriendsObserved,
+		FriendsObserved:       s.friendRosterOwnedLocked(),
 		Profiles:              make(map[int64]PearlCandidateProfile, len(s.pearlProfiles)),
 		HireStates:            make(map[int64]PearlCandidateHireState, len(s.pearlHireStates)),
 		RecommendUIDs:         append([]int64(nil), s.pearlRecommendUIDs...),
@@ -413,33 +426,15 @@ func (s *State) PearlHireTicketDecreased(snapshot PearlHireAttemptSnapshot) bool
 	return s.inventory[pearlHireTicketItemID] == snapshot.TicketCount-1
 }
 
+func (s *State) friendRosterOwnedLocked() bool {
+	return s.roleID > 0 && s.roleID == s.pearlFriendOwner
+}
+
 func (s *State) pearlFriendUIDsLocked() []int64 {
-	seen := make(map[int64]struct{}, len(s.pearlFriendOrder))
-	out := make([]int64, 0, len(s.pearlFriendOrder))
-	for _, key := range s.pearlFriendOrder {
-		relation, ok := s.pearlFriendRelations[key]
-		if !ok {
-			continue
-		}
-		uid := relation.UID0
-		if relation.UID0 != s.roleID && relation.UID1 != s.roleID {
-			continue
-		}
-		if uid == s.roleID && relation.UID1 != s.roleID {
-			uid = relation.UID1
-		} else if relation.UID1 == s.roleID && relation.UID0 != s.roleID {
-			uid = relation.UID0
-		}
-		if uid <= 0 || uid == s.roleID {
-			continue
-		}
-		if _, exists := seen[uid]; exists {
-			continue
-		}
-		seen[uid] = struct{}{}
-		out = append(out, uid)
+	if !s.friendRosterOwnedLocked() {
+		return nil
 	}
-	return out
+	return append([]int64(nil), s.pearlFriendOrder...)
 }
 
 // MarkPearlHireFailed protects a contested UID from being retried for the
@@ -510,9 +505,10 @@ func (s *State) ResetPearlHireObservations() {
 }
 
 func (s *State) resetPearlHireObservationsLocked() {
-	s.pearlFriendRelations = make(map[string]pearlFriendRelation)
+	s.resetFriendVisitLocked()
+	s.pearlFriends = nil
 	s.pearlFriendOrder = nil
-	s.pearlFriendsObserved = false
+	s.pearlFriendOwner = 0
 	s.pearlProfiles = make(map[int64]*PearlCandidateProfile)
 	s.pearlHireStates = make(map[int64]*PearlCandidateHireState)
 	s.pearlRecommendUIDs = nil
@@ -520,13 +516,6 @@ func (s *State) resetPearlHireObservationsLocked() {
 	s.pearlRecommendObserved = false
 	s.pearlEnemies = make(map[int64]int64)
 	s.pearlEnemiesObserved = false
-}
-
-func pearlRelationKey(uid0, uid1 int64) string {
-	if uid1 < uid0 {
-		uid0, uid1 = uid1, uid0
-	}
-	return strconv.FormatInt(uid0, 10) + ":" + strconv.FormatInt(uid1, 10)
 }
 
 func parseExactPositiveInt64(value string) (int64, bool) {

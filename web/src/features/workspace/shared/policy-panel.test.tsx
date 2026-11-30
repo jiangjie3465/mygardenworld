@@ -1,9 +1,30 @@
 import { create } from "@bufbuild/protobuf";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { PolicySchema } from "@/gen/mygardenworld/v1/policy_pb";
-import { UnionViewSchema } from "@/lib/api/workspace-models";
+import { PolicySchema, SelectionMode } from "@/gen/mygardenworld/v1/policy_pb";
+import { GardenViewSchema, UnionViewSchema } from "@/lib/api/workspace-models";
 import PolicyPanel from "./policy-panel";
+
+it.each([false, true])("uses the server's fixed skip flag in both friend selectors: %s", (fixedPickExcluded) => {
+  const uid = BigInt(42);
+  const policy = create(PolicySchema, { plant: {
+    friendSteal: { friendMode: SelectionMode.SPECIFIC, friendCounts: { "42": 3 } },
+    elvesPlant: { stealFriendElvesEnabled: true, friendUids: [uid] },
+  } });
+  const garden = create(GardenViewSchema, { friendTouchFriendsObserved: true, friendTouchFriends: [
+    { uid, name: "测试好友", fixedPickExcluded, availabilityObserved: true, canSteal: true, quotaObserved: true, stolenCount: 1, stealMax: 3 },
+  ] });
+  const html = renderToStaticMarkup(<PolicyPanel policy={policy} section="garden"
+    basicView={null} garden={garden} orders={null} warehouse={null} unionView={null}
+    capabilities={[]} loading={false} saving={false} message="" onPolicyChange={vi.fn()} onSave={vi.fn()} />);
+  expect(html).toContain("今日 1/3");
+  expect(html.match(/>测试好友</g)).toHaveLength(2);
+  expect(html.includes("测试好友 目标次数")).toBe(!fixedPickExcluded);
+  const switches = [...html.matchAll(/>测试好友<[\s\S]*?(<[^>]*data-slot="switch"[^>]*>)/g)].map((match) => match[1]);
+  expect(switches).toHaveLength(2);
+  expect(switches.map((tag) => /\sdata-disabled(?:\s|=|>)/.test(tag))).toEqual([fixedPickExcluded, fixedPickExcluded]);
+  expect(switches.map((tag) => tag.includes('aria-checked="true"'))).toEqual([fixedPickExcluded, !fixedPickExcluded]);
+});
 
 it("exposes independent pearl collection and interval while offline", () => {
   const policy = create(PolicySchema, {basic:{pearl:{autoHireEnabled:true,collectEnabled:false,collectIntervalSeconds:600}}});

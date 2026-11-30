@@ -1,15 +1,12 @@
 package runner
 
 import (
-	"context"
 	"fmt"
 	"time"
 
 	"github.com/SilkageNet/mygardenworld/internal/automation"
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
 )
-
-type cyclicNoteDriveContextKey struct{}
 
 func cyclicNotePendingKey(drive automation.CyclicNoteTaskDrive) automation.CyclicNoteTaskDrive {
 	drive.Progress, drive.FinishCount = 0, 0
@@ -35,14 +32,6 @@ func (r *Runner) validateCyclicNoteDrive(op *automation.PlannedOp, now time.Time
 		return fmt.Errorf("花笺集芳操作已提交，等待服务器任务进度确认（至少 %d）；不重复补做", expected)
 	}
 	return nil
-}
-
-func (r *Runner) validateCyclicNoteDriveBeforeSend(ctx context.Context, name string) error {
-	op, _ := ctx.Value(cyclicNoteDriveContextKey{}).(*automation.PlannedOp)
-	if op == nil || name != op.Kind {
-		return nil
-	}
-	return r.checkOperationResources(op, time.Now())
 }
 
 // Do not infer task progress from a successful business RPC. While namespace

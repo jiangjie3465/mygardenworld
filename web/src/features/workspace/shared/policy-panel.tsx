@@ -288,15 +288,15 @@ export default function PolicyPanel({
                 <ToggleRow label="申请协助" checked={elves?.requestAid ?? false} onChange={(checked) => updateElves({ requestAid: checked })} />
                 <ToggleRow label="领取协助" checked={elves?.receiveAid ?? false} onChange={(checked) => updateElves({ receiveAid: checked })} />
                 <ToggleRow label="协助好友" checked={elves?.helpFriend ?? false} onChange={(checked) => updateElves({ helpFriend: checked })} />
-                <ToggleRow label="摸取指定好友花灵" checked={elvesPlant?.stealFriendElvesEnabled ?? false} onChange={(checked) => updateElvesPlant({ stealFriendElvesEnabled: checked })} description="默认关闭；只访问下方勾选的游戏好友，共用好友摸花次数，不自动购买次数" status={settingStatusForCapability(capabilities, "plant.friend_steal_elves")} />
+                <ToggleRow label="摸取指定好友花灵" checked={elvesPlant?.stealFriendElvesEnabled ?? false} onChange={(checked) => updateElvesPlant({ stealFriendElvesEnabled: checked })} description="关闭「自动摸花」后，使用现有次数摸取所选好友的花灵。标为「固定跳过」的好友无法选择。" status={settingStatusForCapability(capabilities, "plant.friend_steal_elves")} />
                 {elvesPlant?.stealFriendElvesEnabled && (
                   <div className="max-h-72 space-y-2 overflow-y-auto">
                     {garden?.friendTouchFriendsObserved ? (garden.friendTouchFriends.length > 0 ? garden.friendTouchFriends.map((friend) => {
-                      const selected = (elvesPlant.friendUids ?? []).includes(friend.uid);
+                      const selected = !friend.fixedPickExcluded && (elvesPlant.friendUids ?? []).includes(friend.uid);
                       const label = friend.name.trim() || `好友 ${friend.uid.toString()}`;
-                      return <ToggleRow key={friend.uid.toString()} label={label} checked={selected} onChange={(checked) => updateElvesPlant({ friendUids: checked
+                      return <ToggleRow key={friend.uid.toString()} label={label} checked={selected} disabled={friend.fixedPickExcluded} onChange={(checked) => updateElvesPlant({ friendUids: checked
                         ? [...(elvesPlant.friendUids ?? []), friend.uid]
-                        : (elvesPlant.friendUids ?? []).filter((uid) => uid !== friend.uid) })} description={`UID ${friend.uid.toString()}`} />;
+                        : (elvesPlant.friendUids ?? []).filter((uid) => uid !== friend.uid) })} description={`UID ${friend.uid.toString()}${friend.fixedPickExcluded ? " · 固定跳过" : ""}`} />;
                     }) : <p className="px-1 text-xs text-muted-foreground">游戏好友列表为空</p>) : <p className="px-1 text-xs text-muted-foreground">保存后会先同步游戏好友，再选择目标</p>}
                   </div>
                 )}

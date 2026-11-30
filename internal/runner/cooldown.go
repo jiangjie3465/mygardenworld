@@ -144,7 +144,7 @@ func operationCooldownKey(op *automation.PlannedOp) string {
 	}
 	// Full-list/enter failures belong to the RPC, not a particular planner
 	// reason. Push invalidation and bootstrap plans must share this backoff.
-	if isRaceSyncOperation(op) {
+	if isRaceSyncOperation(op) || op.Kind == clientproto.RPCFrdStealEnterFrdSteal.String() {
 		return "rpc:" + op.Kind
 	}
 	if key := strings.TrimSpace(op.CooldownKey); key != "" {

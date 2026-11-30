@@ -20,29 +20,32 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 	message := fmt.Sprintf("%s 完成%s", opDesc(op), r.opSuffix(op))
 	category := op.Category
 	switch op.Kind {
+	case clientproto.RPCFrdStealEnterFrdSteal.String():
+		view := r.state.FriendTouch(result.finishedAt)
+		if !automation.FriendTouchStealMapFresh(view, result.finishedAt) {
+			r.deferFriendQuotaVerification(result, view)
+			return
+		}
 	case clientproto.RPCFlowerPassEnter.String():
 		r.state.NoteFlowerPassEnterSynced()
 	case clientproto.RPCFlowerElvesPassEnter.String():
 		r.state.NoteFlowerElvesPassEnterSynced()
 	case clientproto.RPCFrdHomeGetFrdHomeInfo.String():
 		view := r.state.FriendTouch(result.finishedAt)
-		if view.VisitUID == op.TargetUID {
-			hasTarget := false
-			skipFor := 5 * time.Minute
-			if op.FeatureID == "plant.friend_steal_elves" {
-				_, _, hasTarget = state.PickFriendStealElvesLandFor(view.VisitLands, result.finishedAt, r.state.RoleID(), func(landID int32, land state.LandView) bool {
+		if op.FeatureID == "plant.friend_steal_elves" {
+			if view.VisitUID == op.TargetUID {
+				_, _, hasTarget := state.PickFriendStealElvesLandFor(view.VisitLands, result.finishedAt, r.state.RoleID(), func(landID int32, land state.LandView) bool {
 					return r.state.FriendStealElvesLandSkipped(op.TargetUID, landID, land.PlantTimeMs)
 				})
-				skipFor = automation.FriendStealElvesReenterAfter(view.VisitLands)
-			} else {
-				_, hasTarget = state.PickFriendStealLandID(view.VisitLands, nil, r.state.RoleID(), result.finishedAt)
-			}
-			if !hasTarget {
-				if op.FeatureID == "plant.friend_steal_elves" {
+				if !hasTarget {
+					skipFor := automation.FriendStealElvesReenterAfter(view.VisitLands)
 					r.state.MarkFriendElvesSkipEnter(op.TargetUID, result.finishedAt.Add(skipFor))
-				} else {
-					r.state.MarkFriendTouchSkipEnter(op.TargetUID, result.finishedAt.Add(skipFor))
 				}
+			}
+		} else {
+			r.updateFriendTouchCooldown(view, op.TargetUID, result.finishedAt)
+			if reason := friendGardenElfSkipReason(view, op.TargetUID); reason != "" && view.VisitObservedAtMs >= result.startedAt.UnixMilli() {
+				message = reason
 			}
 		}
 	case clientproto.RPCFrdStealSteal.String():
@@ -63,13 +66,10 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 				kind = "operation_deferred"
 				level = "warn"
 			}
-		} else {
-			r.state.NoteFriendStealSuccess(op.TargetUID, op.TargetID, result.friendStealUsedBefore, result.friendStealUsedBeforeSet, result.finishedAt)
-		}
-		if op.Action == "steal_elves" {
 			r.state.ClearFriendElvesSkipEnter(op.TargetUID)
 		} else {
-			r.state.ClearFriendTouchSkipEnter(op.TargetUID)
+			r.state.NoteFriendStealSuccess(op.TargetUID, op.TargetID, result.friendStealUsedBefore, result.friendStealUsedBeforeSet, result.finishedAt)
+			r.updateFriendTouchCooldown(r.state.FriendTouch(result.finishedAt), op.TargetUID, result.finishedAt)
 		}
 	case clientproto.RPCFrdExtBuyStealCnt.String():
 		r.state.NoteFriendStealPurchase(op.TargetUID, result.friendStealBoughtBefore, result.friendStealBoughtBeforeSet, result.finishedAt)
@@ -390,6 +390,17 @@ func (r *Runner) emitCustomerOrderLimitInfo(policy *pb.Policy, now time.Time) {
 		Message:  fmt.Sprintf("顾客订单暂停: %s，已跳过接单/交付以继续执行其他流程", reason),
 		Level:    "warn",
 	})
+}
+
+func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64, at time.Time) {
+	if view.VisitUID == uid && view.VisitObservedAtMs > 0 {
+		selection := automation.FriendFlowerSelection(r.Policy().GetPlant().GetFriendSteal())
+		if _, ok := state.PickFriendStealLandIDWithSelection(view.VisitLands, nil, r.state.RoleID(), at, selection); ok {
+			r.state.ClearFriendTouchSkipEnter(uid)
+			return
+		}
+	}
+	r.state.MarkFriendTouchSkipEnter(uid, at.Add(friendTouchRevisitDelay))
 }
 
 func raceTaskSuccessMessage(op *automation.PlannedOp) string {

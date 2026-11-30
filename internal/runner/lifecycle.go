@@ -347,6 +347,7 @@ func (r *Runner) connectSession(ctx context.Context, httpc *babigame.HTTPClient,
 		v, err = client.Login(ctx, r.cfg.IsSimulator)
 	}
 	if err == nil {
+		r.observeStartupFriendQuota(map[bool]string{true: "index.reLogin", false: "index.login"}[resume], v)
 		r.state.ApplyV(v)
 		r.syncAccountDisplayName(ctx, v, session)
 	} else {

@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
 	"strconv"
@@ -55,8 +56,9 @@ type FriendTouchView struct {
 	FriendsObserved     bool
 	Profiles            map[int64]PearlCandidateProfile
 	VisitUID            int64
-	VisitObservedAtMs   int64
-	VisitLands          map[int32]LandView
+	// Time of the last complete land map. Changes to individual plots do not refresh it.
+	VisitObservedAtMs int64
+	VisitLands        map[int32]LandView
 }
 
 func FriendTouchConfigFromCatalog() (FriendTouchConfig, bool) {
@@ -87,7 +89,8 @@ func FriendTouchConfigFromCatalog() (FriendTouchConfig, bool) {
 
 func (s *State) applyFrdStealLocked(raw json.RawMessage) {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		s.resetFriendVisitLocked()
 		return
 	}
 	if rawSteal, ok := fields["0"]; ok {
@@ -106,7 +109,8 @@ func (s *State) applyFrdStealLocked(raw json.RawMessage) {
 // only owns pick counters and sparse post-pick land changes.
 func (s *State) applyFrdHomeLocked(raw json.RawMessage) {
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		s.resetFriendVisitLocked()
 		return
 	}
 	if rawUsrLand, ok := fields["0"]; ok {
@@ -156,10 +160,16 @@ func (s *State) applyFrdStealObjectLocked(raw json.RawMessage) {
 	}
 }
 
+func (s *State) resetFriendVisitLocked() {
+	s.frdVisitUID = 0
+	s.frdVisitAtMs = 0
+	s.frdVisitLands = nil
+}
+
 func (s *State) applyFrdVisitUsrLandLocked(raw json.RawMessage) {
-	if isJSONNull(raw) {
-		return
-	}
+	// This object replaces the visited garden. A missing or unreadable full
+	// map cannot establish that every plot is free of elves.
+	s.resetFriendVisitLocked()
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
 		return
@@ -168,64 +178,96 @@ func (s *State) applyFrdVisitUsrLandLocked(raw json.RawMessage) {
 	if !ok || uid <= 0 {
 		return
 	}
-	rawMap, hasMap := fields["1"]
-	if !hasMap || isJSONNull(rawMap) {
-		s.frdVisitUID = uid
-		s.frdVisitAtMs = s.lastApplyMs
-		s.frdVisitLands = map[int32]LandView{}
-		return
-	}
-	parsed := parseFriendLandMap(rawMap)
-	if parsed == nil {
-		return
-	}
 	s.frdVisitUID = uid
-	s.frdVisitAtMs = s.lastApplyMs
-	s.frdVisitLands = parsed
+	s.frdVisitLands = parseFriendLandMap(fields["1"])
+	if s.frdVisitLands != nil {
+		s.frdVisitAtMs = s.lastApplyMs
+	}
 }
 
 func (s *State) applyFrdVisitChgLandLocked(raw json.RawMessage) {
-	if isJSONNull(raw) || s.frdVisitUID <= 0 {
+	if isJSONNull(raw) || s.frdVisitLands == nil {
 		return
 	}
 	parsed := parseFriendLandMap(raw)
 	if parsed == nil {
+		s.frdVisitLands = nil
+		s.frdVisitAtMs = 0
 		return
 	}
-	if s.frdVisitLands == nil {
-		s.frdVisitLands = make(map[int32]LandView)
-	}
 	for landID, land := range parsed {
-		if land.FlowerID == 0 && land.State == 0 {
+		if !land.Observed {
 			delete(s.frdVisitLands, landID)
 			continue
 		}
+		prev := s.frdVisitLands[landID]
+		if prev.isFriendElfPlot() {
+			sameFlower := land.FlowerID == 0 || prev.FlowerID == 0 || land.FlowerID == prev.FlowerID
+			samePlantTime := land.PlantTimeMs == 0 || prev.PlantTimeMs == 0 || land.PlantTimeMs == prev.PlantTimeMs
+			land.friendElfSeen = sameFlower && samePlantTime
+		}
 		s.frdVisitLands[landID] = land
 	}
-	s.frdVisitAtMs = s.lastApplyMs
 }
 
 func parseFriendLandMap(raw json.RawMessage) map[int32]LandView {
 	var asObject map[string]json.RawMessage
-	if json.Unmarshal(raw, &asObject) != nil {
+	if json.Unmarshal(raw, &asObject) != nil || asObject == nil {
 		return nil
 	}
 	out := make(map[int32]LandView, len(asObject))
 	for key, rawLand := range asObject {
 		landID64, err := parseInt64Key(key)
-		if err != nil || landID64 <= 0 || landID64 > int64(^uint32(0)>>1) {
-			continue
+		if err != nil || landID64 <= 0 || landID64 > int64(^uint32(0)>>1) || strconv.FormatInt(landID64, 10) != key {
+			return nil
 		}
-		if isJSONNull(rawLand) {
-			continue
+		land := parseFriendLand(rawLand)
+		if !land.Observed && !isJSONNull(rawLand) {
+			return nil
 		}
-		var landFields map[string]any
-		if json.Unmarshal(rawLand, &landFields) != nil {
-			continue
-		}
-		out[int32(landID64)] = FromPrimary(landFields)
+		out[int32(landID64)] = land
 	}
 	return out
+}
+
+// A null land is a deletion. Unreadable land data invalidates garden coverage.
+// Missing optional elf fields on an otherwise valid ILand are the wire defaults.
+func parseFriendLand(raw json.RawMessage) LandView {
+	var fields map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if decoder.Decode(&fields) != nil || fields == nil {
+		return LandView{}
+	}
+	if field := fields["6"]; field != nil {
+		id, ok := field.(json.Number)
+		if !ok {
+			return LandView{}
+		}
+		if _, err := strconv.ParseUint(id.String(), 10, 31); err != nil {
+			return LandView{}
+		}
+	}
+	land := FromPrimary(fields)
+	if field := fields["8"]; field != nil {
+		var count int
+		switch uids := field.(type) {
+		case []any:
+			count = len(uids)
+		case map[string]any:
+			count = len(uids)
+		case json.Number:
+			if uids.String() != "0" {
+				return LandView{}
+			}
+		default:
+			return LandView{}
+		}
+		if count != len(land.ElvesStealUIDs) {
+			return LandView{}
+		}
+	}
+	return land
 }
 
 func (s *State) applyFrdExtOtherInfoLocked(raw json.RawMessage) {
@@ -339,7 +381,7 @@ func (s *State) FriendTouch(now time.Time) FriendTouchView {
 		StealCntBuyRTimeMs:  s.frdStealCntBuyRTimeMs,
 		StealCntBuyObserved: s.frdStealCntBuyObserved,
 		OtherInfoObserved:   s.frdOtherInfoObserved,
-		FriendsObserved:     s.pearlFriendsObserved,
+		FriendsObserved:     s.friendRosterOwnedLocked(),
 		FriendUIDs:          s.pearlFriendUIDsLocked(),
 		VisitUID:            s.frdVisitUID,
 		VisitObservedAtMs:   s.frdVisitAtMs,
@@ -393,10 +435,10 @@ type FriendStealSelection struct {
 	ExcludeFlowerIDs []int32
 }
 
-// PickFriendStealLandIDWithSelection applies policy flower filters before the
-// deterministic quality/stock ordering used by PickFriendStealLandID.
+// PickFriendStealLandIDWithSelection skips the entire garden when any plot
+// shows elf evidence, then applies the configured ordinary flower filters.
 func PickFriendStealLandIDWithSelection(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection) (int32, bool) {
-	if len(lands) == 0 {
+	if len(lands) == 0 || FriendGardenHasElf(lands) {
 		return 0, false
 	}
 	qualities := positiveInt32Set(selection.Qualities)
@@ -472,14 +514,23 @@ func positiveInt32Set(values []int32) map[int32]bool {
 	return out
 }
 
+func (land LandView) isFriendElfPlot() bool {
+	// A picked elf can leave its UID history after its ID clears.
+	return land.friendElfSeen || land.ElvesID != 0 || len(land.ElvesStealUIDs) > 0
+}
+
+// FriendGardenHasElf includes growing, already picked, and unselected plots.
+func FriendGardenHasElf(lands map[int32]LandView) bool {
+	for _, land := range lands {
+		if land.isFriendElfPlot() {
+			return true
+		}
+	}
+	return false
+}
+
 func friendLandStealable(land LandView, selfUID int64, nowMs int64) bool {
 	if !land.IsPlanted() {
-		return false
-	}
-	// The official client treats a flower-elf plot as a separate action and
-	// always sends stealElves=1. Until that mutation is supported and verified,
-	// never downgrade it to an ordinary flower pick.
-	if land.ElvesID > 0 {
 		return false
 	}
 	if selfUID > 0 && int64SliceContains(land.StealUIDs, selfUID) {

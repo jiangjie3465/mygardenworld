@@ -451,7 +451,7 @@ export function FriendTouchFriendList({
         {friends.map((friend) => {
           const key = friend.uid.toString();
           const target = counts[key] ?? 0;
-          const isExcluded = excluded.has(key);
+          const isExcluded = friend.fixedPickExcluded || excluded.has(key);
           const displayName = friend.name.trim() || (friend.profileObserved ? `UID ${key}` : `好友 ${key}`);
           const progress =
             friend.quotaObserved
@@ -472,7 +472,9 @@ export function FriendTouchFriendList({
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     <span>UID {key}</span>
                     <span>{progress}</span>
-                    {friend.availabilityObserved && friend.canSteal ? (
+                    {friend.fixedPickExcluded ? (
+                      <Badge variant="outline" className="h-5 px-1.5 text-[10px]">固定跳过</Badge>
+                    ) : friend.availabilityObserved && friend.canSteal ? (
                       <Badge variant="outline" className="h-5 px-1.5 text-[10px]">
                         可摘
                       </Badge>
@@ -488,7 +490,7 @@ export function FriendTouchFriendList({
                   </div>
                 </div>
                 <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-                  <Switch checked={isExcluded} onCheckedChange={(checked) => onExcludedChange(friend.uid, checked)} />
+                  <Switch checked={isExcluded} disabled={friend.fixedPickExcluded} onCheckedChange={(checked) => onExcludedChange(friend.uid, checked)} />
                   排除
                 </label>
               </div>

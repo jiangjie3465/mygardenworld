@@ -71,15 +71,6 @@ func (s *State) MarkFriendStealElvesLandUnavailable(friendUID int64, landID int3
 	if s.frdVisitUID == friendUID {
 		if land, ok := s.frdVisitLands[landID]; ok {
 			plantTime = land.PlantTimeMs
-			// Also hide it on the current visit snapshot so the next plan tick
-			// can advance without waiting for another enter.
-			if s.roleID > 0 && !int64SliceContains(land.ElvesStealUIDs, s.roleID) {
-				land.ElvesStealUIDs = append(append([]int64(nil), land.ElvesStealUIDs...), s.roleID)
-				s.frdVisitLands[landID] = land
-			} else if s.roleID <= 0 {
-				land.ElvesID = 0
-				s.frdVisitLands[landID] = land
-			}
 		}
 	}
 	if s.frdStealElvesSkipPlantTime == nil {
