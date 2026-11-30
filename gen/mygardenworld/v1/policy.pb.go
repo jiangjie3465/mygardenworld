@@ -1663,6 +1663,8 @@ type FriendStealPolicy struct {
 	ExcludeUids  []int64         `protobuf:"varint,10,rep,packed,name=exclude_uids,json=excludeUids,proto3" json:"exclude_uids,omitempty"`
 	// Maximum friendship-coin purchases per friend. 0 uses the catalog limit.
 	MaxBuyPerFriend int32 `protobuf:"varint,11,opt,name=max_buy_per_friend,json=maxBuyPerFriend,proto3" json:"max_buy_per_friend,omitempty"`
+	// Defaults to true. Reserve attempts for higher-priced flowers maturing today.
+	PrioritizeValue *bool `protobuf:"varint,12,opt,name=prioritize_value,json=prioritizeValue,proto3,oneof" json:"prioritize_value,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -1772,6 +1774,13 @@ func (x *FriendStealPolicy) GetMaxBuyPerFriend() int32 {
 		return x.MaxBuyPerFriend
 	}
 	return 0
+}
+
+func (x *FriendStealPolicy) GetPrioritizeValue() bool {
+	if x != nil && x.PrioritizeValue != nil {
+		return *x.PrioritizeValue
+	}
+	return false
 }
 
 type FlowerElvesPolicy struct {
@@ -3451,7 +3460,7 @@ const file_mygardenworld_v1_policy_proto_rawDesc = "" +
 	"\x15harvest_delay_seconds\x18\x0f \x01(\x05R\x13harvestDelaySeconds\x1aA\n" +
 	"\x13DemandPriorityEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\xc3\x04\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\x88\x05\n" +
 	"\x11FriendStealPolicy\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
 	"\vsteal_elves\x18\x02 \x01(\bR\n" +
@@ -3467,10 +3476,12 @@ const file_mygardenworld_v1_policy_proto_rawDesc = "" +
 	"\rfriend_counts\x18\t \x03(\v25.mygardenworld.v1.FriendStealPolicy.FriendCountsEntryR\ffriendCounts\x12!\n" +
 	"\fexclude_uids\x18\n" +
 	" \x03(\x03R\vexcludeUids\x12+\n" +
-	"\x12max_buy_per_friend\x18\v \x01(\x05R\x0fmaxBuyPerFriend\x1a?\n" +
+	"\x12max_buy_per_friend\x18\v \x01(\x05R\x0fmaxBuyPerFriend\x12.\n" +
+	"\x10prioritize_value\x18\f \x01(\bH\x00R\x0fprioritizeValue\x88\x01\x01\x1a?\n" +
 	"\x11FriendCountsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x03R\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01\"\x86\x05\n" +
+	"\x05value\x18\x02 \x01(\x05R\x05value:\x028\x01B\x13\n" +
+	"\x11_prioritize_value\"\x86\x05\n" +
 	"\x11FlowerElvesPolicy\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12!\n" +
 	"\fselected_ids\x18\x02 \x03(\x05R\vselectedIds\x12\x1f\n" +
@@ -3752,6 +3763,7 @@ func file_mygardenworld_v1_policy_proto_init() {
 	if File_mygardenworld_v1_policy_proto != nil {
 		return
 	}
+	file_mygardenworld_v1_policy_proto_msgTypes[15].OneofWrappers = []any{}
 	file_mygardenworld_v1_policy_proto_msgTypes[19].OneofWrappers = []any{}
 	file_mygardenworld_v1_policy_proto_msgTypes[27].OneofWrappers = []any{}
 	type x struct{}

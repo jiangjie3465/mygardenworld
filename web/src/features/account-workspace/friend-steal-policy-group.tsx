@@ -56,6 +56,12 @@ export default function FriendStealPolicyGroup({
           onChange={(enabled) => onChange({ enabled })}
           status={settingStatusForCapability(capabilities, "plant.friend_steal")}
         />
+        <ToggleRow
+          label="优先摸高价值花"
+          description="开启后会为今天成熟的高价花预留次数。关闭后只摸当前成熟的花，优先选品质高、库存少的。"
+          checked={policy?.prioritizeValue ?? true}
+          onChange={(prioritizeValue) => onChange({ prioritizeValue })}
+        />
         <SegmentedRow
           label="好友范围"
           value={friendMode}

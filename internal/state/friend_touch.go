@@ -429,6 +429,7 @@ func PickFriendStealLandID(lands map[int32]LandView, inventory map[int32]int32, 
 // FriendStealSelection is a catalog-level flower filter. At most one allow
 // list is populated by policy normalization; the exclude list is independent.
 type FriendStealSelection struct {
+	MatureOnly       bool // pick ready flowers in quality and stock order, ignoring price
 	Qualities        []int32
 	FlowerIDs        []int32
 	ExcludeFlowerIDs []int32
@@ -489,7 +490,7 @@ func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, 
 			continue
 		}
 		value := FlowerBaseSaleGold(flowerID)
-		if value == 0 && readyAtMs > nowMs {
+		if readyAtMs > nowMs && (selection.MatureOnly || value == 0) {
 			continue
 		}
 		candidates = append(candidates, FriendStealCandidate{
@@ -506,7 +507,7 @@ func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, 
 		a, b := candidates[i], candidates[j]
 		readyA, readyB := max(a.ReadyAtMs, nowMs), max(b.ReadyAtMs, nowMs)
 		switch {
-		case a.Value != b.Value:
+		case !selection.MatureOnly && a.Value != b.Value:
 			return a.Value > b.Value
 		case readyA != readyB:
 			return readyA < readyB

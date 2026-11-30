@@ -308,6 +308,36 @@ func TestFriendTouchAllocatesAttemptsByValueAndMaturity(t *testing.T) {
 	}
 }
 
+func TestFriendTouchValuePreferenceWithOneAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		preference *bool
+		wantPick   int32
+		wantWait   int32
+	}{
+		{"default reserves attempt", nil, 0, 12},
+		{"enabled reserves attempt", new(true), 0, 12},
+		{"disabled picks mature flower", new(false), 11, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: 9})
+			policy := &pb.FriendStealPolicy{Enabled: true, PrioritizeValue: tc.preference}
+			s.ApplyV([]byte(fmt.Sprintf(`{"133":{"0":{"0":2001,"1":{
+				"11":{"0":23001,"1":3,"2":1},"12":{"0":23011,"1":2,"2":1,"5":%d}
+			}}}}`, now.Add(time.Minute).UnixMilli())))
+			pick, wait := FriendTouchVisitChoice(s, policy, s.FriendTouch(now), now)
+			if pick.LandID != tc.wantPick || wait.LandID != tc.wantWait {
+				t.Fatalf("got pick %d, wait %d", pick.LandID, wait.LandID)
+			}
+			op, planned := PlanOneFriendTouch(s, policy, now)
+			if planned != (tc.wantPick != 0) || op.TargetID != tc.wantPick {
+				t.Fatalf("unexpected operation %+v (planned %v)", op, planned)
+			}
+		})
+	}
+}
+
 func TestFriendTouchReevaluatesFreshGardenDuringWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := state.New()

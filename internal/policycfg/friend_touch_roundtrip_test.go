@@ -9,6 +9,7 @@ import (
 func TestFriendStealRoundTrip(t *testing.T) {
 	in := &pb.Policy{Plant: &pb.PlantPolicy{FriendSteal: &pb.FriendStealPolicy{
 		Enabled:         true,
+		PrioritizeValue: new(false),
 		Mode:            pb.SelectionMode_SELECTION_MODE_QUALITY,
 		Qualities:       []int32{4, 5},
 		FriendMode:      pb.SelectionMode_SELECTION_MODE_SPECIFIC,
@@ -26,6 +27,9 @@ func TestFriendStealRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := out.GetPlant().GetFriendSteal()
+	if policy.PrioritizeValue == nil || policy.GetPrioritizeValue() {
+		t.Fatalf("explicitly disabled value preference lost: %s", raw)
+	}
 	if !policy.GetEnabled() || policy.GetFriendMode() != pb.SelectionMode_SELECTION_MODE_SPECIFIC || policy.GetFriendCounts()[2001] != 3 {
 		t.Fatalf("roundtrip=%+v raw=%s", policy, raw)
 	}

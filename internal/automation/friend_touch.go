@@ -229,6 +229,7 @@ func FriendFlowerSelection(policy *pb.FriendStealPolicy) state.FriendStealSelect
 	if policy == nil {
 		return selection
 	}
+	selection.MatureOnly = policy.PrioritizeValue != nil && !policy.GetPrioritizeValue()
 	switch policy.GetMode() {
 	case pb.SelectionMode_SELECTION_MODE_QUALITY:
 		selection.Qualities = append([]int32(nil), policy.GetQualities()...)

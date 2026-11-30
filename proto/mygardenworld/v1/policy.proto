@@ -235,6 +235,8 @@ message FriendStealPolicy {
   repeated int64 exclude_uids = 10;
   // Maximum friendship-coin purchases per friend. 0 uses the catalog limit.
   int32 max_buy_per_friend = 11;
+  // Defaults to true. Reserve attempts for higher-priced flowers maturing today.
+  optional bool prioritize_value = 12;
 }
 
 message FlowerElvesPolicy {

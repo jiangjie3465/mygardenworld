@@ -106,6 +106,29 @@ func TestFriendStealCandidatesRankOnePickByBaseSaleGold(t *testing.T) {
 	}
 }
 
+func TestFriendStealMaturePicksWithDifferentPrices(t *testing.T) {
+	lands := map[int32]LandView{
+		1: {FlowerID: 23001, State: 3, Lvl: 1},
+		2: {FlowerID: 23011, State: 3, Lvl: 1},
+	}
+	stock := map[int32]int32{23011: 10}
+	for _, tc := range []struct {
+		name      string
+		selection FriendStealSelection
+		wantLand  int32
+	}{
+		{"rank by sale price", FriendStealSelection{}, 2},
+		{"rank by stock at equal quality", FriendStealSelection{MatureOnly: true}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id, ok := PickFriendStealLandIDWithSelection(lands, stock, 100, time.Now(), tc.selection)
+			if !ok || id != tc.wantLand {
+				t.Fatalf("picked plot %d (%v), want %d", id, ok, tc.wantLand)
+			}
+		})
+	}
+}
+
 func TestFriendStealCandidatesPreferEarlierMaturityAtEqualGold(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	due := now.Add(time.Minute).UnixMilli()
