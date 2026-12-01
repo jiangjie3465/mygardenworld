@@ -14,7 +14,12 @@
 - 先用本机现有 android-37.1 模拟器（`xiaomi_Medium_Phone`）开发验证，最后用 Redmi K100 Pro 真机验收。
 - 不修改游戏协议、runner、automation 和状态权威逻辑。
 
-## 2. 当前进度（2026-09-04）
+## 2. 当前进度（2026-12-01）
+
+- `feature/android-app` 已包含上游 `v1.1.12`（`0b8c1bf`）。该版本更新了支付宝登录信息和恢复状态提示，并合入莳花纪闻按任务缺口种植的调整。
+- 小花园 Android 0.1.2（`versionCode = 3`）已生成签名 APK。Android 和 Web 在「好友摸花」设置中提供按账号保存的「优先摸高价值花」开关，默认开启。两档都遵守固定好友排除和有花灵就跳过整园的规则。
+- 11 月 30 日已发布配套后端和 Web（`3152cc0`）。同一好友花园有 11、19、22 金币三档成熟花，开启时摸到 22 金币，关闭时摸到 11 金币，两次均收到游戏成功回执。「只剩一次时等待当天更贵的花成熟」已通过回归测试，仍待线上实测。
+- 该次发布保留了原有 0.1.1 安卓下载。0.1.2 的构建、单元测试、lint 和签名校验均已通过，完整真机验收仍见第 9 节。
 
 ### 已完成
 
@@ -27,7 +32,7 @@
 - 测试：移动端登录成功/失败、设备字段校验、refresh 轮换保留设备信息、MobileLogout 只撤销移动端 token。
 - `deploy/caddy/Caddyfile.example` 提供 HTTPS 边缘示例。
 
-后端 P0 补齐（本轮，未提交）：
+后端 P0 补齐（`586e0fd`）：
 
 - `AuthService.ListMobileSessions / RevokeMobileSession` 与 `MobileSession` 消息；只列出/撤销当前用户自己的移动端会话，需要 Bearer 认证。
 - 测试：v6 → v7 迁移；移动端 refresh 重放、过期、Web token 混用、设备撤销、用户禁用；会话列表标记当前设备且隐藏他人会话；跨用户撤销返回 NotFound。
@@ -35,7 +40,7 @@
 - `Makefile` 新增 `android:test / android:lint / android:build / android:check`。
 - `AGENTS.md` 更新为 schema v7，并增加 Android 章节。
 
-Android P1～P3（本轮，未提交）：
+Android P1～P3（`1fcbfba`、`6cef179`）：
 
 - Gradle Wrapper 9.3.1；`app/build.gradle.kts` 自定义 `generateProto` 任务用 Maven 上的 protoc 4.36.1 在构建期生成 Java Lite；`trimCatalog` 任务从 `web/src/lib/game/catalog.json` 生成精简目录到 assets。
 - `network_security_config`：debug 允许 cleartext + 用户 CA，release 只信任系统 CA；`BuildConfig.ALLOW_INSECURE_ENDPOINTS` 控制地址校验。
@@ -64,7 +69,7 @@ Android P4（已提交）：
 
 修过的问题：新增账号等长耗时 RPC 超时（改为 180 秒）；业务 RPC 返回 `unauthenticated` 时误登出；重进同账号时追赶日志页覆盖了日志窗口。
 
-Web 功能对齐（2026-09-28，未提交）：
+Web 功能对齐（2026-09-28，`ce5bff3`）：
 
 - 起因：生产账号「潘婷」处于 5000 请求保护，点「启动」失败却无任何提示。原因是 `AccountsViewModel` 用 `runCatching` 吞掉了 `ConnectAccount` 的错误，且 Android 从未展示 `AccountStatus` 的异常原因；恢复所需的「5000 异常后允许重新登录」开关只存在于 Web。
 - 启动/暂停与 Web 一致：启动 = `ConnectAccount`，暂停/停止 = `DisconnectAccount`，失败直接显示；账号卡片显示首条异常原因；工作区顶部有可折叠的「异常信息」横幅，遇到 5000 保护时指出缺少的开关并提供「前往设置」。
@@ -81,7 +86,7 @@ Web 功能对齐（2026-09-28，未提交）：
 ### 与本文件的差距
 
 - [x] 生产部署：`https://dztel.dztddev.com` 由 Nginx 反代到 systemd 运行的 gardend（见 `deploy/nginx/`），证书由 certbot 自动续期；凭据在 `deploy/credentials.local.md`（gitignore）；release APK 已在模拟器上通过该域名完成登录与 WebSocket 连接，证书链验证通过。
-- [ ] 真机 Redmi K100 Pro 验收（第 10 节真机清单）。
+- [ ] 真机 Redmi K100 Pro 验收（第 9 节真机清单）。
 - [x] 日志页的“竞赛同步日志折叠”。
 - [x] 策略中的品质/花朵多选（SelectionMode 与 id 列表）编辑器。
 - [x] release 签名与 R8：`android/keystore.properties`（gitignored，见 `keystore.properties.example`）提供签名；release 开启 minify + 资源压缩，规则见 `app/proguard-rules.pro`；`minifiedDebug` 变体用于在 http 模拟器上验证 R8 规则。release APK 约 4 MB。
@@ -107,7 +112,7 @@ AuthService.MobileLogout(MobileLogoutRequest{refresh_token})
 - refresh token 不写入日志。
 - Web 的 `Login/Refresh/Logout` Cookie 流程保持不变。
 
-### 待补充的设备会话 RPC
+### 已实现的设备会话 RPC
 
 ```text
 AuthService.ListMobileSessions(ListMobileSessionsRequest{})
@@ -210,7 +215,7 @@ android/
 按优先级排列；完成一项就在这里勾掉。
 
 ### 一、真机验收（最紧要）
-- [ ] Redmi K100 Pro 安装 release 包（`make android:release` 产物，或桌面上的 `xiaohuayuan-0.1.0-release.apk`），用 admin 登录 `https://dztel.dztddev.com`，添加游戏账号。
+- [ ] Redmi K100 Pro 安装 release 包（`make android:release` 产物），用 admin 登录 `https://dztel.dztddev.com`，添加游戏账号。
 - [ ] 逐项检查：Wi-Fi 与移动网络切换、长时间后台后恢复、支付宝扫码登录、深色主题、系统字体放大、旋转。
 - [ ] 观察一天的耗电和内存。
 - [ ] 服务器只有 1.6 GB 内存，多账号在线后观察 `gardend` 内存（systemd 上限 400 MB，见 `deploy/nginx/gardend.service.example`）。
@@ -218,7 +223,7 @@ android/
 ### 二、生产运维
 - [ ] 首次登录后在 Web 端修改 admin 密码，并同步更新 `deploy/credentials.local.md`。
 - [ ] 数据备份：`/opt/mygardenworld/data/garden.db` 与 `garden.db.key` 每日打包到本机或 OSS。
-- [ ] `make deploy` 脚本：构建内嵌 Web UI 的二进制、上传、重启（步骤见 `deploy/nginx/README.md`）。
+- [x] `make deploy` 脚本：构建内嵌 Web UI 的二进制、上传、重启（步骤见 `deploy/nginx/README.md`）。
 - [ ] 决定 jf 应用去留；不用则清理其容器和镜像。
 
 ### 三、App 功能补齐
