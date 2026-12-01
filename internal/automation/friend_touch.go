@@ -17,6 +17,7 @@ const (
 	friendTouchOtherInfoTTL = 30 * time.Second
 	friendTouchVisitTTL     = 30 * time.Second
 	friendTouchSyncBatch    = 50
+	friendTouchMissingRetry = 30 * time.Second
 )
 
 type friendTouchTarget struct {
@@ -37,61 +38,49 @@ func FixedFriendTouchExclusion(uid int64) string {
 }
 
 func friendTouchOperations(s *state.State, policy *pb.FriendStealPolicy, now time.Time) []PlannedOp {
-	if policy == nil || !policy.GetEnabled() {
+	if s == nil || policy == nil || !policy.GetEnabled() {
 		return nil
 	}
-	if planned, ok := PlanOneFriendTouch(s, policy, now); ok {
-		return []PlannedOp{planned}
-	}
-	return nil
-}
-
-// PlanOneFriendTouch advances the observed friend-garden state machine by at
-// most one operation. Unknown quota, friend membership, or flower state is
-// never interpreted as permission to mutate server state.
-func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.Time) (PlannedOp, bool) {
-	if s == nil || policy == nil || !policy.GetEnabled() {
-		return PlannedOp{}, false
-	}
 	if policy.GetStealElves() {
-		return unsupportedFriendElves(), true
+		return []PlannedOp{unsupportedFriendElves()}
 	}
 	cfg, ok := state.FriendTouchConfigFromCatalog()
 	if !ok {
-		return blockedFriendTouch("好友摸花目录常量缺失，无法确认次数与友情币成本"), true
+		return []PlannedOp{blockedFriendTouch("好友摸花目录常量缺失，无法确认次数与友情币成本")}
 	}
 	view := s.FriendTouch(now)
 	goal := friendTouchGoal()
 	if !view.FriendsObserved {
-		return friendTouchSyncOp(clientproto.RPCFrdEnter.String(), goal, "friend", "好友列表未同步，先拉取服务端好友关系", nil, friendTouchPriority+6), true
+		return []PlannedOp{friendTouchSyncOp(clientproto.RPCFrdEnter.String(), goal, "friend", "好友列表未同步，先拉取服务端好友关系", nil, friendTouchPriority+6)}
 	}
 
 	targets := friendTouchTargets(policy, view, cfg, now)
 	if len(targets) == 0 {
-		return PlannedOp{}, false
-	}
-	profileUIDs := friendTouchProfileUIDs(view, targets)
-	if len(profileUIDs) > 0 {
-		return friendTouchSyncOp(clientproto.RPCOpptGetDetailOppts.String(), goal, "profile", "摸花目标好友名称未同步", firstUIDs(profileUIDs), friendTouchPriority+5), true
+		return nil
 	}
 	if !FriendTouchStealMapFresh(view, now) {
-		return friendTouchVerificationOp(goal), true
-	}
-	otherUIDs := friendTouchOtherInfoUIDs(view, targets, now)
-	if len(otherUIDs) > 0 {
-		return friendTouchSyncOp(clientproto.RPCFrdExtGetFrdOtherInfoByUids.String(), goal, "availability", "好友可摸状态未同步或已过期", firstUIDs(otherUIDs), friendTouchPriority+4), true
+		return []PlannedOp{friendTouchVerificationOp(goal)}
 	}
 
 	inventory := s.Inventory()
 	selection := FriendFlowerSelection(policy)
+	var ops []PlannedOp
+	// Finish the open garden while its complete snapshot is fresh. A different
+	// garden with a due forecast may go first. When revisits are needed, serve
+	// the least recently visited garden first.
+	sort.SliceStable(targets, func(i, j int) bool {
+		a, b := targets[i].UID, targets[j].UID
+		if dueA, dueB := friendTouchMaturityDue(view, a, now), friendTouchMaturityDue(view, b, now); dueA != dueB {
+			return dueA
+		}
+		if freshA, freshB := friendTouchVisitFresh(view, a, now), friendTouchVisitFresh(view, b, now); freshA != freshB {
+			return freshA
+		}
+		return view.Schedule[a].VisitedAtMs < view.Schedule[b].VisitedAtMs
+	})
 	var missingPurchaseQuota bool
 	for _, target := range targets {
-		info := view.OtherInfo[target.UID]
-		if !friendTouchInfoFresh(info.ObservedAt, now) || !info.IsSteal {
-			continue
-		}
-		stolen := view.StealMap[target.UID]
-		if stolen >= target.Count {
+		if !friendTouchAvailabilityFresh(view, target.UID, now) || !view.OtherInfo[target.UID].IsSteal || view.StealMap[target.UID] >= target.Count {
 			continue
 		}
 		available, budget := friendTouchAttempts(policy, cfg, view, inventory, target, now)
@@ -105,39 +94,70 @@ func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.T
 			if s.FriendTouchSkipEnter(target.UID, now) {
 				continue
 			}
-			return friendTouchGardenOp(goal, view, target.UID, "同步好友花园，准备单次摸花"), true
+			ops = append(ops, friendTouchGardenOp(goal, view, target.UID, "同步好友花园，准备摸花"))
+			break
 		}
 		pick, _ := friendTouchGardenChoice(view, inventory, s.RoleID(), now, selection, budget)
-		if pick.LandID == 0 {
-			continue
+		if pick.LandID != 0 {
+			ops = append(ops, friendTouchPickOp(goal, view, target, pick, cfg, available))
+			break
 		}
-		label := friendTouchLabel(view, target.UID)
-		flower := FriendTouchFlowerLabel(pick)
-		if available == 0 {
-			reason := fmt.Sprintf("为好友 %s 的%s兑换 1 次摸花次数（友情币 %d）", label, flower, cfg.PickAddCost)
-			planned := friendTouchBaseOp(clientproto.RPCFrdExtBuyStealCnt.String(), goal, "buy", reason, friendTouchPriority+1)
-			planned.OperationID = planned.Kind + ":" + strconv.FormatInt(target.UID, 10)
-			planned.TargetUID = target.UID
-			planned.TargetID = pick.LandID
-			planned.FlowerID = pick.FlowerID
-			planned.Count = 1
-			planned.ItemCost = map[int32]int32{state.FriendCoinItemID(): cfg.PickAddCost}
-			planned.FeatureID = "plant.friend_steal_buy"
-			return planned, true
+	}
+	if uids := friendTouchOtherInfoUIDs(view, targets, now); len(uids) > 0 {
+		priority := friendTouchPriority - 1
+		uid := uids[0]
+		if friendTouchVisitFresh(view, uid, now) && (len(ops) == 0 || !friendTouchMaturityDue(view, ops[0].TargetUID, now)) {
+			for _, target := range targets {
+				if target.UID != uid {
+					continue
+				}
+				_, budget := friendTouchAttempts(policy, cfg, view, inventory, target, now)
+				if pick, _ := friendTouchGardenChoice(view, inventory, s.RoleID(), now, selection, budget); pick.LandID != 0 {
+					priority = friendTouchPriority + 4
+				}
+				break
+			}
 		}
-		reason := fmt.Sprintf("向好友 %s 摸取%s，摸取前可用 %d 次", label, flower, min(available, target.Count-stolen))
-		planned := friendTouchBaseOp(clientproto.RPCFrdStealSteal.String(), goal, "steal", reason, friendTouchPriority)
+		ops = append(ops, friendTouchSyncOp(clientproto.RPCFrdExtGetFrdOtherInfoByUids.String(), goal, "availability", "分批轮查好友可摸状态", firstUIDs(uids), priority))
+	}
+	if uids := friendTouchProfileUIDs(view, targets); len(uids) > 0 {
+		ops = append(ops, friendTouchSyncOp(clientproto.RPCOpptGetDetailOppts.String(), goal, "profile", "同步好友名称", firstUIDs(uids), friendTouchPriority-2))
+	}
+	if len(ops) == 0 && missingPurchaseQuota {
+		ops = append(ops, blockedFriendTouch("今日额外摸花购买次数未同步，拒绝重复消耗友情币"))
+	}
+	return ops
+}
+
+// PlanOneFriendTouch returns the preferred operation for the current tick.
+func PlanOneFriendTouch(s *state.State, policy *pb.FriendStealPolicy, now time.Time) (PlannedOp, bool) {
+	ops := friendTouchOperations(s, policy, now)
+	if len(ops) == 0 {
+		return PlannedOp{}, false
+	}
+	return ops[0], true
+}
+
+func friendTouchPickOp(goal Goal, view state.FriendTouchView, target friendTouchTarget, pick state.FriendStealCandidate, cfg state.FriendTouchConfig, available int32) PlannedOp {
+	label := friendTouchLabel(view, target.UID)
+	flower := FriendTouchFlowerLabel(pick)
+	var planned PlannedOp
+	if available == 0 {
+		reason := fmt.Sprintf("为好友 %s 的%s兑换 1 次摸花次数（友情币 %d）", label, flower, cfg.PickAddCost)
+		planned = friendTouchBaseOp(clientproto.RPCFrdExtBuyStealCnt.String(), goal, "buy", reason, friendTouchPriority+1)
+		planned.OperationID = planned.Kind + ":" + strconv.FormatInt(target.UID, 10)
+		planned.ItemCost = map[int32]int32{state.FriendCoinItemID(): cfg.PickAddCost}
+		planned.FeatureID = "plant.friend_steal_buy"
+	} else {
+		reason := fmt.Sprintf("向好友 %s 摸取%s，摸取前可用 %d 次", label, flower, min(available, target.Count-view.StealMap[target.UID]))
+		planned = friendTouchBaseOp(clientproto.RPCFrdStealSteal.String(), goal, "steal", reason, friendTouchPriority)
 		planned.OperationID = planned.Kind + ":" + strconv.FormatInt(target.UID, 10) + ":" + strconv.FormatInt(int64(pick.LandID), 10)
-		planned.TargetUID = target.UID
-		planned.TargetID = pick.LandID
-		planned.FlowerID = pick.FlowerID
-		planned.Count = 1
-		return planned, true
 	}
-	if missingPurchaseQuota {
-		return blockedFriendTouch("今日额外摸花购买次数未同步，拒绝重复消耗友情币"), true
-	}
-	return PlannedOp{}, false
+	planned.TargetUID = target.UID
+	planned.TargetID = pick.LandID
+	planned.FlowerID = pick.FlowerID
+	planned.Count = 1
+	return planned
 }
 
 func friendTouchGoal() Goal {
@@ -326,12 +346,47 @@ func friendTouchProfileUIDs(view state.FriendTouchView, targets []friendTouchTar
 func friendTouchOtherInfoUIDs(view state.FriendTouchView, targets []friendTouchTarget, now time.Time) []int64 {
 	out := make([]int64, 0, len(targets))
 	for _, target := range targets {
-		info, exists := view.OtherInfo[target.UID]
-		if !exists || !friendTouchInfoFresh(info.ObservedAt, now) {
-			out = append(out, target.UID)
+		uid := target.UID
+		if view.StealMap[uid] >= target.Count || friendTouchAvailabilityFresh(view, uid, now) {
+			continue
 		}
+		last := view.Schedule[uid].CheckedAtMs
+		if last > view.OtherInfo[uid].ObservedAt && now.UnixMilli()-last < friendTouchMissingRetry.Milliseconds() &&
+			(!friendTouchMaturityDue(view, uid, now) || last >= view.Schedule[uid].MaturityAtMs) {
+			continue
+		}
+		out = append(out, uid)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if dueA, dueB := friendTouchMaturityNeedsCheck(view, a, now), friendTouchMaturityNeedsCheck(view, b, now); dueA != dueB {
+			return dueA
+		}
+		if freshA, freshB := friendTouchVisitFresh(view, a, now), friendTouchVisitFresh(view, b, now); freshA != freshB {
+			return freshA
+		}
+		ageA := max(view.OtherInfo[a].ObservedAt, view.Schedule[a].CheckedAtMs)
+		ageB := max(view.OtherInfo[b].ObservedAt, view.Schedule[b].CheckedAtMs)
+		if ageA != ageB {
+			return ageA < ageB
+		}
+		return a < b
+	})
 	return out
+}
+
+func friendTouchMaturityDue(view state.FriendTouchView, uid int64, now time.Time) bool {
+	ready := view.Schedule[uid].MaturityAtMs
+	return ready > 0 && ready <= now.UnixMilli()
+}
+
+func friendTouchAvailabilityFresh(view state.FriendTouchView, uid int64, now time.Time) bool {
+	info := view.OtherInfo[uid]
+	return friendTouchInfoFresh(info.ObservedAt, now) && (info.IsSteal || !friendTouchMaturityNeedsCheck(view, uid, now))
+}
+
+func friendTouchMaturityNeedsCheck(view state.FriendTouchView, uid int64, now time.Time) bool {
+	return friendTouchMaturityDue(view, uid, now) && view.OtherInfo[uid].ObservedAt < view.Schedule[uid].MaturityAtMs
 }
 
 func firstUIDs(uids []int64) []int64 {
@@ -409,9 +464,8 @@ func unsupportedFriendElves() PlannedOp {
 	return planned
 }
 
-// ValidateFriendTouchMutation re-plans immediately before a mutating RPC and
-// rejects a stale queued target. This closes the decision-to-execution gap for
-// quota, friendship, availability, and land changes.
+// ValidateFriendTouchMutation checks the selected target immediately before
+// sending. Scheduling changes for other friends do not invalidate this pick.
 func ValidateFriendTouchMutation(s *state.State, policy *pb.FriendStealPolicy, queued *PlannedOp, now time.Time) error {
 	if queued == nil {
 		return fmt.Errorf("好友摸花操作为空")
@@ -419,14 +473,33 @@ func ValidateFriendTouchMutation(s *state.State, policy *pb.FriendStealPolicy, q
 	if queued.Kind != clientproto.RPCFrdStealSteal.String() && queued.Kind != clientproto.RPCFrdExtBuyStealCnt.String() {
 		return nil
 	}
-	current, ok := PlanOneFriendTouch(s, policy, now)
-	if !ok || !current.Executable || current.Status == PlanStatusBlocked || current.Status == PlanStatusAdapterMissing {
+	cfg, ok := state.FriendTouchConfigFromCatalog()
+	if s == nil || !ok || !policy.GetEnabled() || policy.GetStealElves() {
 		return fmt.Errorf("好友摸花前置状态已变化")
 	}
-	if current.Kind != queued.Kind || current.TargetUID != queued.TargetUID || current.TargetID != queued.TargetID || current.FlowerID != queued.FlowerID || current.Count != queued.Count || !sameFriendTouchItemCost(current.ItemCost, queued.ItemCost) {
-		return fmt.Errorf("好友摸花目标已变化：计划=%s/%d/%d，当前=%s/%d/%d", queued.Kind, queued.TargetUID, queued.TargetID, current.Kind, current.TargetUID, current.TargetID)
+	view := s.FriendTouch(now)
+	uid := queued.TargetUID
+	if !view.FriendsObserved || !FriendTouchStealMapFresh(view, now) || !friendTouchAvailabilityFresh(view, uid, now) ||
+		!view.OtherInfo[uid].IsSteal || !friendTouchVisitFresh(view, uid, now) {
+		return fmt.Errorf("好友摸花前置状态已变化")
 	}
-	return nil
+	for _, target := range friendTouchTargets(policy, view, cfg, now) {
+		if target.UID != uid {
+			continue
+		}
+		inventory := s.Inventory()
+		available, budget := friendTouchAttempts(policy, cfg, view, inventory, target, now)
+		pick, _ := friendTouchGardenChoice(view, inventory, s.RoleID(), now, FriendFlowerSelection(policy), budget)
+		if pick.LandID != 0 {
+			current := friendTouchPickOp(friendTouchGoal(), view, target, pick, cfg, available)
+			if current.Kind == queued.Kind && current.TargetID == queued.TargetID && current.FlowerID == queued.FlowerID &&
+				current.Count == queued.Count && sameFriendTouchItemCost(current.ItemCost, queued.ItemCost) {
+				return nil
+			}
+		}
+		break
+	}
+	return fmt.Errorf("好友摸花目标已变化：计划=%s/%d/%d", queued.Kind, uid, queued.TargetID)
 }
 
 func sameFriendTouchItemCost(a, b map[int32]int32) bool {

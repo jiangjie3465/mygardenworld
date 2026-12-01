@@ -388,6 +388,9 @@ func (r *Runner) executeOperation(ctx context.Context, client *babigame.Client, 
 	}
 	r.emitOperationPlanned(attempt)
 
+	if op.Kind == clientproto.RPCFrdExtGetFrdOtherInfoByUids.String() && op.FeatureID == "plant.friend_steal" {
+		r.state.NoteFriendTouchCheck(op.TargetUIDs, attempt.startedAt)
+	}
 	raw, err := r.executePlannedOp(ctx, client, session, op)
 	result := operationResult{
 		operationAttempt: attempt,

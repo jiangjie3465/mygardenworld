@@ -20,6 +20,21 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 	message := fmt.Sprintf("%s 完成%s", opDesc(op), r.opSuffix(op))
 	category := op.Category
 	switch op.Kind {
+	case clientproto.RPCFrdExtGetFrdOtherInfoByUids.String():
+		if op.FeatureID == "plant.friend_steal" {
+			view := r.state.FriendTouch(result.finishedAt)
+			returned, ready := 0, 0
+			for _, uid := range op.TargetUIDs {
+				info := view.OtherInfo[uid]
+				if info.ObservedAt >= result.startedAt.UnixMilli() && info.ObservedAt > 0 {
+					returned++
+					if info.IsSteal {
+						ready++
+					}
+				}
+			}
+			message = fmt.Sprintf("同步好友摘花状态 完成 · 检查 %d 人，返回 %d 人，可摘 %d 人", len(op.TargetUIDs), returned, ready)
+		}
 	case clientproto.RPCFrdStealEnterFrdSteal.String():
 		view := r.state.FriendTouch(result.finishedAt)
 		if !automation.FriendTouchStealMapFresh(view, result.finishedAt) {
@@ -43,12 +58,25 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 				}
 			}
 		} else {
-			wait := r.updateFriendTouchCooldown(view, op.TargetUID, result.finishedAt)
-			if reason := friendGardenElfSkipReason(view, op.TargetUID); reason != "" && view.VisitObservedAtMs >= result.startedAt.UnixMilli() {
+			if view.VisitUID != op.TargetUID || view.VisitObservedAtMs <= 0 || view.VisitObservedAtMs < result.startedAt.UnixMilli() {
+				r.state.MarkFriendTouchSkipEnter(op.TargetUID, result.finishedAt.Add(friendTouchRevisitDelay))
+				message = fmt.Sprintf("好友 %d 的花园未返回完整地块，稍后重试", op.TargetUID)
+				break
+			}
+			r.state.NoteFriendTouchVisit(op.TargetUID, result.finishedAt)
+			pick, wait, next := r.updateFriendTouchCooldown(view, op.TargetUID, result.finishedAt)
+			if reason := friendGardenElfSkipReason(view, op.TargetUID); reason != "" {
 				message = reason
 			} else if wait.LandID != 0 {
 				readyAt := time.UnixMilli(wait.ReadyAtMs).In(state.NextCalendarDayReset(result.finishedAt).Location())
 				message = fmt.Sprintf("为好友 %s 保留摸花次数，%s 预计 %s 成熟", view.Profiles[op.TargetUID].Name, automation.FriendTouchFlowerLabel(wait), readyAt.Format("15:04:05"))
+			} else if pick.LandID != 0 {
+				message = fmt.Sprintf("同步好友花园 完成 · %s 可摸 %s", op.Reason, automation.FriendTouchFlowerLabel(pick))
+			} else if next > 0 {
+				readyAt := time.UnixMilli(next).In(state.NextCalendarDayReset(result.finishedAt).Location())
+				message = fmt.Sprintf("%s · 暂无符合条件的成熟花，预计 %s 回访", op.Reason, readyAt.Format("15:04:05"))
+			} else {
+				message = op.Reason + " · 进园后无符合条件的成熟花或剩余次数"
 			}
 		}
 	case clientproto.RPCFrdStealSteal.String():
@@ -398,17 +426,22 @@ func (r *Runner) emitCustomerOrderLimitInfo(policy *pb.Policy, now time.Time) {
 	})
 }
 
-func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64, at time.Time) (wait state.FriendStealCandidate) {
+func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64, at time.Time) (pick, wait state.FriendStealCandidate, next int64) {
 	until := at.Add(friendTouchRevisitDelay)
 	if view.VisitUID == uid && view.VisitObservedAtMs > 0 {
-		var pick state.FriendStealCandidate
-		pick, wait = automation.FriendTouchVisitChoice(r.state, r.Policy().GetPlant().GetFriendSteal(), view, at)
+		policy := r.Policy().GetPlant().GetFriendSteal()
+		next = state.NextFriendStealMaturity(view.VisitLands, r.state.RoleID(), at, automation.FriendFlowerSelection(policy))
+		pick, wait = automation.FriendTouchVisitChoice(r.state, policy, view, at)
+		if wait.LandID != 0 {
+			next = wait.ReadyAtMs
+		}
+		r.state.NoteFriendTouchMaturity(uid, next)
 		if pick.LandID != 0 {
 			r.state.ClearFriendTouchSkipEnter(uid)
-			return wait
+			return pick, wait, next
 		}
-		if wait.LandID != 0 {
-			maturity := time.UnixMilli(wait.ReadyAtMs)
+		if next > 0 {
+			maturity := time.UnixMilli(next)
 			if maturity.Before(until) {
 				until = maturity
 			}
@@ -418,7 +451,7 @@ func (r *Runner) updateFriendTouchCooldown(view state.FriendTouchView, uid int64
 		until = reset
 	}
 	r.state.MarkFriendTouchSkipEnter(uid, until)
-	return wait
+	return pick, wait, next
 }
 
 func raceTaskSuccessMessage(op *automation.PlannedOp) string {

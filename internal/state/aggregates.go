@@ -164,6 +164,7 @@ type socialState struct {
 	frdVisitAtMs           int64
 	frdVisitLands          map[int32]LandView
 	frdStealSkipEnterUntil map[int64]int64
+	frdTouchSchedule       map[int64]FriendTouchSchedule
 }
 
 type assetState struct {

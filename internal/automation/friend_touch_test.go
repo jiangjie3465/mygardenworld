@@ -96,6 +96,70 @@ func TestFriendTouchVerifiesFeatureBeforeAvailability(t *testing.T) {
 	}
 }
 
+func TestFriendTouchRoundRobinWith139Friends(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := state.New()
+		policy := &pb.FriendStealPolicy{Enabled: true}
+		uids := make([]int64, 139)
+		for i := range uids {
+			uids[i] = 2001 + int64(i)
+		}
+		applyFriendTouchFixture(s, uids, nil, nil)
+		time.Sleep(31 * time.Second)
+		for i, newFriends := range []int{50, 50, 39} {
+			now := time.Now()
+			ops := friendTouchOperations(s, policy, now)
+			sync := ops[len(ops)-1]
+			if sync.Kind != clientproto.RPCFrdExtGetFrdOtherInfoByUids.String() || len(sync.TargetUIDs) < newFriends || len(sync.TargetUIDs) > 50 {
+				t.Fatalf("batch %d did not round-robin: %+v", i+1, ops)
+			}
+			for j, uid := range sync.TargetUIDs[:newFriends] {
+				if uid != uids[i*50+j] {
+					t.Fatalf("batch %d revisited a friend before scanning the rest: %v", i+1, sync.TargetUIDs)
+				}
+			}
+			s.NoteFriendTouchCheck(sync.TargetUIDs, now)
+			if i == 0 {
+				// An incomplete response must still let later batches run.
+				s.ApplyV([]byte(`{"110":{"1":{"2050":{"0":1}}}}`))
+				s.ApplyV([]byte(`{"133":{"0":{"0":2050,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+				pick, ok := PlanOneFriendTouch(s, policy, now)
+				if !ok || pick.TargetUID != 2050 || pick.Kind != clientproto.RPCFrdStealSteal.String() {
+					t.Fatalf("a ready friend was blocked by unsynced friends: %+v", pick)
+				}
+				if err := ValidateFriendTouchMutation(s, policy, &pick, now); err != nil {
+					t.Fatalf("unrelated unsynced friends blocked a valid pick: %v", err)
+				}
+			}
+			time.Sleep(20 * time.Second)
+		}
+	})
+}
+
+func TestFriendTouchKeepsOpenGardenThenRotates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := state.New()
+		policy := &pb.FriendStealPolicy{Enabled: true}
+		now := applyFriendTouchFixture(s, []int64{2001, 2002, 2003}, map[int64]bool{2001: true, 2002: true, 2003: true}, nil)
+		s.ApplyV([]byte(`{"133":{"0":{"0":2002,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+		s.NoteFriendTouchVisit(2002, now)
+		op, ok := PlanOneFriendTouch(s, policy, now)
+		if !ok || op.Kind != clientproto.RPCFrdStealSteal.String() || op.TargetUID != 2002 {
+			t.Fatalf("expected open garden to keep its turn, got %+v", op)
+		}
+
+		s.NoteFriendTouchMaturity(2003, now.UnixMilli()+1)
+		time.Sleep(time.Millisecond)
+		due, ok := PlanOneFriendTouch(s, policy, time.Now())
+		if !ok || due.Kind != clientproto.RPCFrdHomeGetFrdHomeInfo.String() || due.TargetUID != 2003 {
+			t.Fatalf("expected due maturity to get the next visit, got %+v", due)
+		}
+		if err := ValidateFriendTouchMutation(s, policy, &op, time.Now()); err != nil {
+			t.Fatalf("another friend's maturity invalidated already planned pick: %v", err)
+		}
+	})
+}
+
 func TestFriendTouchDisabledDoesNotSyncFriendList(t *testing.T) {
 	s := state.New()
 	now := time.Now()

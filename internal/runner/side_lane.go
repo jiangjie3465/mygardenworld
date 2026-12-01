@@ -194,6 +194,12 @@ func sideLaneWaitScope(op *automation.PlannedOp) string {
 	if op == nil {
 		return ""
 	}
+	if op.FeatureID == "plant.friend_steal" || op.FeatureID == "plant.friend_steal_buy" {
+		if op.Action == "sync" {
+			return op.OperationID
+		}
+		return "plant.friend_steal:visit_or_pick"
+	}
 	if scope := strings.TrimSpace(op.CooldownKey); scope != "" {
 		return scope
 	}

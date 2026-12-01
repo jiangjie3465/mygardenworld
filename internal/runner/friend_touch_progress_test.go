@@ -120,3 +120,46 @@ func TestFriendTouchReservesTwoAttemptsWhilePickingAnotherGarden(t *testing.T) {
 		}
 	})
 }
+
+func TestFriendTouchRechecksAtMaturityWithValueReservationOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newOperationEventTestRunner()
+		r.policy = automation.DefaultPolicy()
+		p := r.policy.Plant.FriendSteal
+		p.Enabled = true
+		matureOnly := false
+		p.PrioritizeValue = &matureOnly
+		start := time.Now()
+		maturity := start.Add(6 * time.Second)
+		r.state.ApplyV([]byte(fmt.Sprintf(`{
+			"7":{"0":{"0":100}},
+			"24":{"0":{"0":100,"9":%d},"1":[{"0":100,"1":2001}]},
+			"28":{"5":[{"0":2001,"1":"好友","4":20}]},
+			"110":{"1":{"2001":{"0":1}}},
+			"111":{"0":{"0":100,"1":{},"3":%d}},
+			"133":{"0":{"0":2001,"1":{"10":{"0":23001,"1":2,"2":1,"5":%d}}}}
+		}`, start.UnixMilli(), start.UnixMilli(), maturity.UnixMilli())))
+		r.handleOperationSuccess(t.Context(), operationResult{
+			operationAttempt: operationAttempt{op: &automation.PlannedOp{
+				Kind: clientproto.RPCFrdHomeGetFrdHomeInfo.String(), TargetUID: 2001,
+			}, startedAt: start},
+			finishedAt: start,
+		})
+		r.state.ApplyV([]byte(`{"110":{"1":{"2001":{"0":0}}}}`))
+		if !r.state.FriendTouchSkipEnter(2001, start) ||
+			r.state.FriendTouchSkipEnter(2001, maturity) {
+			t.Fatal("garden should wait until forecast maturity")
+		}
+		time.Sleep(maturity.Sub(start))
+		now := time.Now()
+		op, ok := automation.PlanOneFriendTouch(r.state, p, now)
+		if !ok || op.Kind != clientproto.RPCFrdExtGetFrdOtherInfoByUids.String() || len(op.TargetUIDs) != 1 || op.TargetUIDs[0] != 2001 {
+			t.Fatalf("expected a fresh availability check at maturity, got %+v", op)
+		}
+		r.state.ApplyV([]byte(`{"110":{"1":{"2001":{"0":1}}}}`))
+		op, ok = automation.PlanOneFriendTouch(r.state, p, now)
+		if !ok || op.Kind != clientproto.RPCFrdStealSteal.String() || op.TargetID != 10 {
+			t.Fatalf("expected mature plot to be picked, got %+v", op)
+		}
+	})
+}

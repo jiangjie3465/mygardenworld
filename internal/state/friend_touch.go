@@ -59,6 +59,14 @@ type FriendTouchView struct {
 	// Time of the last complete land map. Changes to individual plots do not refresh it.
 	VisitObservedAtMs int64
 	VisitLands        map[int32]LandView
+	Schedule          map[int64]FriendTouchSchedule
+}
+
+// FriendTouchSchedule tracks per-friend work within the current game session.
+type FriendTouchSchedule struct {
+	CheckedAtMs  int64
+	VisitedAtMs  int64
+	MaturityAtMs int64
 }
 
 func FriendTouchConfigFromCatalog() (FriendTouchConfig, bool) {
@@ -412,7 +420,51 @@ func (s *State) FriendTouch(now time.Time) FriendTouchView {
 			view.VisitLands[landID] = land
 		}
 	}
+	if len(s.frdTouchSchedule) > 0 {
+		view.Schedule = make(map[int64]FriendTouchSchedule, len(s.frdTouchSchedule))
+		for uid, schedule := range s.frdTouchSchedule {
+			view.Schedule[uid] = schedule
+		}
+	}
 	return view
+}
+
+// NoteFriendTouchCheck rotates requested friends even when the server omits a row.
+func (s *State) NoteFriendTouchCheck(uids []int64, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frdTouchSchedule == nil {
+		s.frdTouchSchedule = make(map[int64]FriendTouchSchedule)
+	}
+	for _, uid := range uids {
+		schedule := s.frdTouchSchedule[uid]
+		schedule.CheckedAtMs = at.UnixMilli()
+		s.frdTouchSchedule[uid] = schedule
+	}
+}
+
+// NoteFriendTouchVisit records when this garden got its turn.
+func (s *State) NoteFriendTouchVisit(uid int64, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frdTouchSchedule == nil {
+		s.frdTouchSchedule = make(map[int64]FriendTouchSchedule)
+	}
+	schedule := s.frdTouchSchedule[uid]
+	schedule.VisitedAtMs = at.UnixMilli()
+	s.frdTouchSchedule[uid] = schedule
+}
+
+// NoteFriendTouchMaturity replaces the forecast from the most recent garden visit.
+func (s *State) NoteFriendTouchMaturity(uid, readyAtMs int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.frdTouchSchedule == nil {
+		s.frdTouchSchedule = make(map[int64]FriendTouchSchedule)
+	}
+	schedule := s.frdTouchSchedule[uid]
+	schedule.MaturityAtMs = readyAtMs
+	s.frdTouchSchedule[uid] = schedule
 }
 
 // ReadyFriendStealLandID picks one stealable plot on the currently opened friend garden.
@@ -465,6 +517,23 @@ type FriendStealCandidate struct {
 // including regrowing crops with an observed maturity time. Equal values favor
 // ready or earlier-maturing flowers, then the usual quality and stock order.
 func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection) []FriendStealCandidate {
+	return friendStealCandidates(lands, inventory, selfUID, now, selection, false)
+}
+
+// NextFriendStealMaturity forecasts a revisit independently of value reservations.
+func NextFriendStealMaturity(lands map[int32]LandView, selfUID int64, now time.Time, selection FriendStealSelection) int64 {
+	selection.MatureOnly = false
+	var next int64
+	reset := NextCalendarDayReset(now).UnixMilli()
+	for _, candidate := range friendStealCandidates(lands, nil, selfUID, now, selection, true) {
+		if ready := candidate.ReadyAtMs; ready > now.UnixMilli() && ready < reset && (next == 0 || ready < next) {
+			next = ready
+		}
+	}
+	return next
+}
+
+func friendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection, includeUnpricedFuture bool) []FriendStealCandidate {
 	if len(lands) == 0 || FriendGardenHasElf(lands) {
 		return nil
 	}
@@ -490,7 +559,7 @@ func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, 
 			continue
 		}
 		value := FlowerBaseSaleGold(flowerID)
-		if readyAtMs > nowMs && (selection.MatureOnly || value == 0) {
+		if readyAtMs > nowMs && (selection.MatureOnly || (value == 0 && !includeUnpricedFuture)) {
 			continue
 		}
 		candidates = append(candidates, FriendStealCandidate{
