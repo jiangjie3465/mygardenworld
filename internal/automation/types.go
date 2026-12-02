@@ -259,6 +259,9 @@ type PlannedOp struct {
 	Status      string
 	Executable  bool
 	SyncOnly    bool
+	// FriendVisitObservedAtMs marks a pick, purchase or availability recheck
+	// continuing an open, validated garden. It is local scheduling metadata.
+	FriendVisitObservedAtMs int64
 	// PreemptFarm ranks this op above the farm lane (login race sync/take,
 	// finish, giveUp). Side-lane locking is unchanged.
 	PreemptFarm    bool

@@ -152,19 +152,22 @@ type elvesState struct {
 }
 
 type socialState struct {
-	frdStealObserved       bool
-	frdStealRTimeMs        int64
-	frdStealMap            map[int64]int32
-	frdStealCntBuyObserved bool
-	frdStealCntBuyRTimeMs  int64
-	frdStealCntBuyMap      map[int64]int32
-	frdOtherInfo           map[int64]FriendOtherInfoView
-	frdOtherInfoObserved   bool
-	frdVisitUID            int64
-	frdVisitAtMs           int64
-	frdVisitLands          map[int32]LandView
-	frdStealSkipEnterUntil map[int64]int64
-	frdTouchSchedule       map[int64]FriendTouchSchedule
+	frdStealObserved         bool
+	frdStealRTimeMs          int64
+	frdStealMap              map[int64]int32
+	frdStealAckDay           int32
+	frdStealAckUsed          map[int64]int32
+	frdStealCntBuyObserved   bool
+	frdStealCntBuyRTimeMs    int64
+	frdStealCntBuyMap        map[int64]int32
+	frdStealCntBuyPendingDay int32 // ambiguous purchase awaiting a dated relation snapshot
+	frdOtherInfo             map[int64]FriendOtherInfoView
+	frdOtherInfoObserved     bool
+	frdVisitUID              int64
+	frdVisitAtMs             int64
+	frdVisitLands            map[int32]LandView
+	frdStealSkipEnterUntil   map[int64]int64
+	frdTouchSchedule         map[int64]FriendTouchSchedule
 }
 
 type assetState struct {

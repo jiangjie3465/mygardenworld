@@ -44,18 +44,20 @@ type FriendTouchFriendView struct {
 
 // FriendTouchView is the session-scoped friend-touch state snapshot.
 type FriendTouchView struct {
-	StealObserved       bool
-	StealRTimeMs        int64
-	StealMap            map[int64]int32
-	StealCntBuyMap      map[int64]int32
-	StealCntBuyRTimeMs  int64
-	StealCntBuyObserved bool
-	OtherInfo           map[int64]FriendOtherInfoView
-	OtherInfoObserved   bool
-	FriendUIDs          []int64
-	FriendsObserved     bool
-	Profiles            map[int64]PearlCandidateProfile
-	VisitUID            int64
+	StealObserved            bool
+	UsedQuotaKnown           bool // effective per-friend usage for the day of this snapshot
+	StealRTimeMs             int64
+	StealMap                 map[int64]int32
+	StealCntBuyMap           map[int64]int32
+	StealCntBuyRTimeMs       int64
+	StealCntBuyObserved      bool
+	PurchaseQuotaSyncPending bool
+	OtherInfo                map[int64]FriendOtherInfoView
+	OtherInfoObserved        bool
+	FriendUIDs               []int64
+	FriendsObserved          bool
+	Profiles                 map[int64]PearlCandidateProfile
+	VisitUID                 int64
 	// Time of the last complete land map. Changes to individual plots do not refresh it.
 	VisitObservedAtMs int64
 	VisitLands        map[int32]LandView
@@ -149,21 +151,27 @@ func (s *State) applyFrdStealObjectLocked(raw json.RawMessage) {
 	}
 	s.frdStealObserved = true
 	if rawRTime, ok := fields["3"]; ok {
-		if ms, ok := readExactInt64Raw(rawRTime); ok {
-			s.frdStealRTimeMs = ms
+		ms, _ := readExactInt64Raw(rawRTime)
+		receivedAt := time.UnixMilli(s.lastApplyMs)
+		if ms > 0 && frdStealMapFresh(s.frdStealRTimeMs, receivedAt) && !frdStealMapFresh(ms, receivedAt) {
+			// A snapshot dated outside today cannot replace today's confirmed usage.
+			return
 		}
+		if s.frdStealRTimeMs > 0 && !frdStealMapFresh(s.frdStealRTimeMs, time.UnixMilli(ms)) {
+			s.frdStealMap = nil
+		}
+		s.frdStealRTimeMs = ms
 	}
 	if rawMap, ok := fields["1"]; ok {
 		if isJSONNull(rawMap) {
 			s.frdStealMap = nil
 		} else {
 			parsed := parseInt64Int32Map(rawMap)
-			if parsed != nil {
-				// IFrdSteal.stealMap is an authoritative current-day map when
-				// present. Replacement prevents yesterday's omitted UIDs from
-				// surviving a reset as non-zero usage.
-				s.frdStealMap = parsed
+			if parsed == nil {
+				s.frdStealObserved = false
+				s.frdStealRTimeMs = 0
 			}
+			s.frdStealMap = parsed
 		}
 	}
 }
@@ -321,30 +329,29 @@ func (s *State) applyFrdExtOtherInfoLocked(raw json.RawMessage) {
 	s.frdOtherInfoObserved = true
 }
 
-func (s *State) applyFrdStealCntBuyLocked(raw json.RawMessage) {
-	if isJSONNull(raw) {
+func friendPurchaseCounts(base map[string]json.RawMessage) (map[int64]int32, bool) {
+	// The owner and full roster have already been validated. An omitted/null
+	// field 104 in this snapshot is an observed empty purchase map.
+	if raw := base["104"]; len(raw) != 0 && !isJSONNull(raw) {
+		counts := parseInt64Int32Map(raw)
+		return counts, counts != nil
+	}
+	return nil, true
+}
+
+func (s *State) applyFrdStealCntBuyLocked(snapshot *friendRelationSnapshot) {
+	reset := snapshot.purchaseResetMs
+	if reset <= 0 {
 		return
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
+	receivedAt := time.UnixMilli(s.lastApplyMs)
+	if frdStealMapFresh(s.frdStealCntBuyRTimeMs, receivedAt) && !frdStealMapFresh(reset, receivedAt) {
 		return
 	}
-	// This function is called only for a full namespace-24 base object. An
-	// omitted/null field 104 therefore means an observed empty purchase map,
-	// not unknown state.
-	s.frdStealCntBuyObserved = true
-	s.frdStealCntBuyMap = nil
-	if rawRTime, ok := fields["9"]; ok {
-		if ms, ok := readExactInt64Raw(rawRTime); ok {
-			s.frdStealCntBuyRTimeMs = ms
-		}
-	}
-	if rawMap, ok := fields["104"]; ok {
-		if !isJSONNull(rawMap) {
-			if parsed := parseInt64Int32Map(rawMap); parsed != nil {
-				s.frdStealCntBuyMap = parsed
-			}
-		}
+	s.frdStealCntBuyRTimeMs = reset
+	s.frdStealCntBuyMap, s.frdStealCntBuyObserved = snapshot.purchases, snapshot.purchasesObserved
+	if s.frdStealCntBuyObserved && s.frdStealCntBuyPendingDay == calendarDayID(time.UnixMilli(reset)) {
+		s.frdStealCntBuyPendingDay = 0
 	}
 }
 
@@ -357,11 +364,11 @@ func parseInt64Int32Map(raw json.RawMessage) map[int64]int32 {
 	for key, rawValue := range asObject {
 		uid, err := parseInt64Key(key)
 		if err != nil || uid <= 0 {
-			continue
+			return nil
 		}
 		count, ok := readExactInt32Raw(rawValue)
 		if !ok || count < 0 {
-			continue
+			return nil
 		}
 		out[uid] = count
 	}
@@ -379,25 +386,51 @@ func frdStealMapFresh(rTimeMs int64, now time.Time) bool {
 	return calendarDayID(now) == calendarDayID(time.UnixMilli(rTimeMs))
 }
 
+func (s *State) friendUsedQuotaKnownLocked(now time.Time) bool {
+	if !s.frdStealObserved || s.frdStealRTimeMs <= 0 {
+		return false
+	}
+	if frdStealMapFresh(s.frdStealRTimeMs, now) {
+		return true
+	}
+	// The client discards usage from before local midnight. Require a valid
+	// millisecond date and an independent game record confirming today's date.
+	usedDate := time.UnixMilli(s.frdStealRTimeMs)
+	return usedDate.Year() >= 2000 && usedDate.Before(now) &&
+		s.frdStealCntBuyObserved && frdStealMapFresh(s.frdStealCntBuyRTimeMs, now)
+}
+
 // FriendTouch returns a defensive snapshot for planners and query APIs.
 func (s *State) FriendTouch(now time.Time) FriendTouchView {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	purchasePending := s.frdStealCntBuyPendingDay == calendarDayID(now)
 	view := FriendTouchView{
-		StealObserved:       s.frdStealObserved,
-		StealRTimeMs:        s.frdStealRTimeMs,
-		StealCntBuyRTimeMs:  s.frdStealCntBuyRTimeMs,
-		StealCntBuyObserved: s.frdStealCntBuyObserved,
-		OtherInfoObserved:   s.frdOtherInfoObserved,
-		FriendsObserved:     s.friendRosterOwnedLocked(),
-		FriendUIDs:          s.pearlFriendUIDsLocked(),
-		VisitUID:            s.frdVisitUID,
-		VisitObservedAtMs:   s.frdVisitAtMs,
+		StealObserved:            s.frdStealObserved,
+		UsedQuotaKnown:           s.friendUsedQuotaKnownLocked(now),
+		StealRTimeMs:             s.frdStealRTimeMs,
+		StealCntBuyRTimeMs:       s.frdStealCntBuyRTimeMs,
+		StealCntBuyObserved:      s.frdStealCntBuyObserved && !purchasePending,
+		PurchaseQuotaSyncPending: purchasePending,
+		OtherInfoObserved:        s.frdOtherInfoObserved,
+		FriendsObserved:          s.friendRosterOwnedLocked(),
+		FriendUIDs:               s.pearlFriendUIDsLocked(),
+		VisitUID:                 s.frdVisitUID,
+		VisitObservedAtMs:        s.frdVisitAtMs,
 	}
 	if frdStealMapFresh(s.frdStealRTimeMs, now) && len(s.frdStealMap) > 0 {
 		view.StealMap = cloneInt64Int32Map(s.frdStealMap)
 	}
-	if frdStealMapFresh(s.frdStealCntBuyRTimeMs, now) && len(s.frdStealCntBuyMap) > 0 {
+	if view.UsedQuotaKnown && s.frdStealAckDay == calendarDayID(now) {
+		if view.StealMap == nil {
+			view.StealMap = cloneInt64Int32Map(s.frdStealAckUsed)
+		} else {
+			for uid, used := range s.frdStealAckUsed {
+				view.StealMap[uid] = max(view.StealMap[uid], used)
+			}
+		}
+	}
+	if view.StealCntBuyObserved && frdStealMapFresh(s.frdStealCntBuyRTimeMs, now) && len(s.frdStealCntBuyMap) > 0 {
 		view.StealCntBuyMap = cloneInt64Int32Map(s.frdStealCntBuyMap)
 	}
 	if len(s.frdOtherInfo) > 0 {
@@ -481,7 +514,7 @@ func PickFriendStealLandID(lands map[int32]LandView, inventory map[int32]int32, 
 // FriendStealSelection is a catalog-level flower filter. At most one allow
 // list is populated by policy normalization; the exclude list is independent.
 type FriendStealSelection struct {
-	MatureOnly       bool // pick ready flowers in quality and stock order, ignoring price
+	MatureOnly       bool // exclude flowers that have not matured
 	Qualities        []int32
 	FlowerIDs        []int32
 	ExcludeFlowerIDs []int32
@@ -514,8 +547,8 @@ type FriendStealCandidate struct {
 }
 
 // FriendStealCandidates ranks eligible ordinary flowers by per-pick value,
-// including regrowing crops with an observed maturity time. Equal values favor
-// ready or earlier-maturing flowers, then the usual quality and stock order.
+// including regrowing crops with an observed maturity time unless MatureOnly is set.
+// Equal values favor ready or earlier-maturing flowers, then quality and stock order.
 func FriendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, selfUID int64, now time.Time, selection FriendStealSelection) []FriendStealCandidate {
 	return friendStealCandidates(lands, inventory, selfUID, now, selection, false)
 }
@@ -576,7 +609,7 @@ func friendStealCandidates(lands map[int32]LandView, inventory map[int32]int32, 
 		a, b := candidates[i], candidates[j]
 		readyA, readyB := max(a.ReadyAtMs, nowMs), max(b.ReadyAtMs, nowMs)
 		switch {
-		case !selection.MatureOnly && a.Value != b.Value:
+		case a.Value != b.Value:
 			return a.Value > b.Value
 		case readyA != readyB:
 			return readyA < readyB
@@ -703,10 +736,13 @@ func (s *State) FriendStealCounters(uid int64, now time.Time) (used, bought int3
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	usedObserved = s.frdStealObserved && frdStealMapFresh(s.frdStealRTimeMs, now)
-	boughtObserved = s.frdStealCntBuyObserved && frdStealMapFresh(s.frdStealCntBuyRTimeMs, now)
-	if usedObserved {
+	usedObserved = s.friendUsedQuotaKnownLocked(now)
+	boughtObserved = s.frdStealCntBuyObserved && frdStealMapFresh(s.frdStealCntBuyRTimeMs, now) && s.frdStealCntBuyPendingDay != calendarDayID(now)
+	if usedObserved && frdStealMapFresh(s.frdStealRTimeMs, now) {
 		used = s.frdStealMap[uid]
+	}
+	if usedObserved && s.frdStealAckDay == calendarDayID(now) {
+		used = max(used, s.frdStealAckUsed[uid])
 	}
 	if boughtObserved {
 		bought = s.frdStealCntBuyMap[uid]
@@ -722,14 +758,7 @@ func (s *State) NoteFriendStealSuccess(uid int64, landID int32, usedBefore int32
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if usedBeforeObserved && s.frdStealObserved && frdStealMapFresh(s.frdStealRTimeMs, now) {
-		if s.frdStealMap == nil {
-			s.frdStealMap = make(map[int64]int32)
-		}
-		if minimum := usedBefore + 1; s.frdStealMap[uid] < minimum {
-			s.frdStealMap[uid] = minimum
-		}
-	}
+	s.noteFriendStealUsedLocked(uid, usedBefore, usedBeforeObserved, now)
 	if s.frdVisitUID != uid {
 		return
 	}
@@ -741,15 +770,31 @@ func (s *State) NoteFriendStealSuccess(uid int64, landID int32, usedBefore int32
 	s.frdVisitLands[landID] = land
 }
 
-// NoteFriendStealPurchase reconciles a successful purchase response that omits
-// namespace-24 field 104, preventing a duplicate friendship-coin spend.
-func (s *State) NoteFriendStealPurchase(uid int64, boughtBefore int32, boughtBeforeObserved bool, now time.Time) {
-	if s == nil || uid <= 0 || !boughtBeforeObserved {
+// NoteFriendStealPurchase reconciles a successful purchase after its response
+// has been applied. Only a dated relation snapshot can settle a purchase that
+// spanned midnight.
+func (s *State) NoteFriendStealPurchase(uid int64, boughtBefore int32, boughtBeforeObserved bool, startedAt, now time.Time, reply json.RawMessage) {
+	if s == nil || uid <= 0 {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.frdStealCntBuyObserved || !frdStealMapFresh(s.frdStealCntBuyRTimeMs, now) {
+	if calendarDayID(startedAt) != calendarDayID(now) {
+		var response struct {
+			Friends json.RawMessage `json:"24"`
+		}
+		if json.Unmarshal(reply, &response) == nil && len(response.Friends) > 0 {
+			snapshot := parsePearlFriends(response.Friends, s.roleID)
+			if snapshot != nil && snapshot.purchasesObserved && frdStealMapFresh(snapshot.purchaseResetMs, now) {
+				return
+			}
+		}
+		// A separate push received before this ACK may predate the debit.
+		// Require another snapshot before allowing any further coin spend.
+		s.frdStealCntBuyPendingDay = calendarDayID(now)
+		return
+	}
+	if !boughtBeforeObserved || !s.frdStealCntBuyObserved || !frdStealMapFresh(s.frdStealCntBuyRTimeMs, now) {
 		return
 	}
 	if s.frdStealCntBuyMap == nil {
@@ -813,8 +858,7 @@ func (s *State) FriendTouchFriends(now time.Time) []FriendTouchFriendView {
 }
 
 func friendTouchQuotaFresh(view FriendTouchView, now time.Time) bool {
-	return view.StealObserved && view.StealCntBuyObserved &&
-		frdStealMapFresh(view.StealRTimeMs, now) && frdStealMapFresh(view.StealCntBuyRTimeMs, now)
+	return view.UsedQuotaKnown && view.StealCntBuyObserved && frdStealMapFresh(view.StealCntBuyRTimeMs, now)
 }
 
 func cloneInt64Int32Map(in map[int64]int32) map[int64]int32 {

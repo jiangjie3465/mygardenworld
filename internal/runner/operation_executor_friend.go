@@ -16,18 +16,23 @@ import (
 // current day's counters. Back off only the verification RPC. A later state
 // update can make the next garden visit or pick runnable immediately.
 func (r *Runner) deferFriendQuotaVerification(result operationResult, view state.FriendTouchView) {
-	const reason = "服务端已应答，今日摸花次数仍未同步"
 	op := result.op
-	cd := r.setSideOperationCooldown(op, result.finishedAt, nil, reason, 0)
-	r.mu.RLock()
-	startup := r.startupFriendQuota
-	r.mu.RUnlock()
-	evidence, _ := json.Marshal(map[string]any{
-		"rpc": op.Kind, "cooldownUntilMs": cd.Until.UnixMilli(),
-		"verificationReply": summarizeFriendQuota(result.raw), "startupReply": startup,
-		"usedObserved": view.StealObserved, "usedResetDate": friendQuotaDate(view.StealRTimeMs),
+	reason := "服务端已应答，今日摸花次数仍未同步"
+	fields := map[string]any{
+		"rpc": op.Kind, "usedObserved": view.StealObserved, "usedResetDate": friendQuotaDate(view.StealRTimeMs),
 		"purchasesObserved": view.StealCntBuyObserved, "purchaseResetDate": friendQuotaDate(view.StealCntBuyRTimeMs),
-	})
+	}
+	if op.Kind == clientproto.RPCFrdEnter.String() {
+		reason = "好友关系已应答，跨日购买的摸花次数仍未确认"
+	} else {
+		r.mu.RLock()
+		fields["startupReply"] = r.startupFriendQuota
+		r.mu.RUnlock()
+		fields["verificationReply"] = summarizeFriendQuota(result.raw)
+	}
+	cd := r.setSideOperationCooldown(op, result.finishedAt, nil, reason, 0)
+	fields["cooldownUntilMs"] = cd.Until.UnixMilli()
+	evidence, _ := json.Marshal(fields)
 	r.emit(Event{
 		Kind: "operation_deferred", Category: op.Category, Domain: op.Domain, Action: "blocked",
 		Label: operationEventLabel(op), Level: "warn", PayloadJSON: string(evidence),

@@ -216,9 +216,15 @@
 // bonus. Ordinary picks use one flower as the baseline. The account's
 // skillPickExt can award an extra flower on a successful ordinary pick.
 // Used and purchased attempts are per friend.
-// A successful enterFrdSteal can return an empty delta while the last used
-// counter still belongs to yesterday. Defer verification until a later retry
-// or current-day evidence from login, lazySync, or another state update.
+// A successful enterFrdSteal may return an empty delta. The official client's
+// getStealMap drops usage dated before the latest midnight reset. For ordinary
+// picks, a valid older 111.0.3 and today's 24.0.9 therefore start the used
+// count at zero. Same-day acknowledged picks still count when a delta is
+// omitted. A missing or invalid used-counter timestamp cannot establish quota.
+// Once today's usage is observed, a delayed prior-day 111 cannot reset it.
+// A purchase acknowledged across midnight uses the game's new-day purchase
+// count. If the reply omits that evidence, the runner waits for a dated
+// friend list refresh before spending any more friendship coins on picks.
 //
 // # Cyclic Note Activity (Namespace 23)
 //

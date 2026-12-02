@@ -20,6 +20,14 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 	message := fmt.Sprintf("%s 完成%s", opDesc(op), r.opSuffix(op))
 	category := op.Category
 	switch op.Kind {
+	case clientproto.RPCFrdEnter.String():
+		if op.FeatureID == "plant.friend_steal" {
+			view := r.state.FriendTouch(result.finishedAt)
+			if view.PurchaseQuotaSyncPending {
+				r.deferFriendQuotaVerification(result, view)
+				return
+			}
+		}
 	case clientproto.RPCFrdExtGetFrdOtherInfoByUids.String():
 		if op.FeatureID == "plant.friend_steal" {
 			view := r.state.FriendTouch(result.finishedAt)
@@ -37,7 +45,7 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 		}
 	case clientproto.RPCFrdStealEnterFrdSteal.String():
 		view := r.state.FriendTouch(result.finishedAt)
-		if !automation.FriendTouchStealMapFresh(view, result.finishedAt) {
+		if !view.UsedQuotaKnown {
 			r.deferFriendQuotaVerification(result, view)
 			return
 		}
@@ -80,6 +88,10 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 			}
 		}
 	case clientproto.RPCFrdStealSteal.String():
+		// Do not carry a pre-midnight attempt count into the next day's ACK.
+		if !result.startedAt.IsZero() && !result.finishedAt.Before(state.NextCalendarDayReset(result.startedAt)) {
+			result.friendStealUsedBefore = 0
+		}
 		if op.Action == "steal_elves" {
 			if r.state.FriendStealElvesActuallyStolen(op.TargetUID, op.TargetID, op.ItemID,
 				result.friendStealElvesCntBefore, result.friendStealElvesCntBeforeSet,
@@ -106,7 +118,7 @@ func (r *Runner) handleOperationSuccess(ctx context.Context, result operationRes
 			}
 		}
 	case clientproto.RPCFrdExtBuyStealCnt.String():
-		r.state.NoteFriendStealPurchase(op.TargetUID, result.friendStealBoughtBefore, result.friendStealBoughtBeforeSet, result.finishedAt)
+		r.state.NoteFriendStealPurchase(op.TargetUID, result.friendStealBoughtBefore, result.friendStealBoughtBeforeSet, result.startedAt, result.finishedAt, result.raw)
 	case clientproto.RPCUsrLandHarvest.String(), clientproto.RPCUsrLandHarvestOneKey.String():
 		if op.GoalID == "elves_plant" || op.DemandID == "elves_plant" || op.FeatureID == "plant.elves_night_harvest" {
 			r.state.ClearElvesRound()

@@ -16,55 +16,76 @@ type pearlFriendRelation struct {
 	UID1 int64
 }
 
-func (s *State) applyPearlFriendsLocked(raw json.RawMessage) {
+type friendRelationSnapshot struct {
+	owner             int64
+	relations         []pearlFriendRelation
+	purchaseResetMs   int64
+	purchases         map[int64]int32
+	purchasesObserved bool
+}
+
+// A complete relation snapshot includes both the owner's base and the list.
+// Relation-only deltas are authenticated against the previously owned roster.
+func parsePearlFriends(raw json.RawMessage, roleID int64) *friendRelationSnapshot {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil {
-		return
+		return nil
 	}
 	rawRelations, hasRelations := fields["1"]
-	if !hasRelations {
-		return
-	}
-	if isJSONNull(rawRelations) {
-		return
+	if !hasRelations || isJSONNull(rawRelations) {
+		return nil
 	}
 	var relations []json.RawMessage
 	if json.Unmarshal(rawRelations, &relations) != nil {
-		return
+		return nil
 	}
-	parsed := make([]pearlFriendRelation, 0, len(relations))
+	snapshot := &friendRelationSnapshot{relations: make([]pearlFriendRelation, 0, len(relations))}
 	for _, rawRelation := range relations {
 		var relationFields map[string]json.RawMessage
 		if json.Unmarshal(rawRelation, &relationFields) != nil {
-			return
+			return nil
 		}
 		uid0, ok0 := readExactInt64Raw(relationFields["0"])
 		uid1, ok1 := readExactInt64Raw(relationFields["1"])
 		if !ok0 || !ok1 || uid0 <= 0 || uid1 <= 0 {
-			return
+			return nil
 		}
-		parsed = append(parsed, pearlFriendRelation{UID0: uid0, UID1: uid1})
+		snapshot.relations = append(snapshot.relations, pearlFriendRelation{UID0: uid0, UID1: uid1})
 	}
 	rawBase, hasBase := fields["0"]
 	if hasBase {
-		var baseFields map[string]json.RawMessage
-		if json.Unmarshal(rawBase, &baseFields) != nil {
-			return
+		var base map[string]json.RawMessage
+		if json.Unmarshal(rawBase, &base) != nil {
+			return nil
 		}
-		baseUID, validBaseUID := readExactInt64Raw(baseFields["0"])
-		if !validBaseUID || baseUID <= 0 || (s.roleID > 0 && s.roleID != baseUID) {
-			return
+		owner, ok := readExactInt64Raw(base["0"])
+		if !ok || owner <= 0 || (roleID > 0 && roleID != owner) {
+			return nil
 		}
-		s.applyFrdStealCntBuyLocked(rawBase)
-		s.pearlFriendOwner = baseUID
+		snapshot.owner = owner
+		snapshot.purchaseResetMs, _ = readExactInt64Raw(base["9"])
+		snapshot.purchases, snapshot.purchasesObserved = friendPurchaseCounts(base)
+	}
+	return snapshot
+}
+
+func (s *State) applyPearlFriendsLocked(raw json.RawMessage) {
+	snapshot := parsePearlFriends(raw, s.roleID)
+	if snapshot == nil {
+		return
+	}
+	hasBase := snapshot.owner != 0
+	if hasBase {
+		s.applyFrdStealCntBuyLocked(snapshot)
+		s.pearlFriendOwner = snapshot.owner
 	} else if !s.friendRosterOwnedLocked() {
 		return
 	}
 	if hasBase {
-		s.pearlFriends = make(map[int64]struct{}, len(parsed))
+		s.pearlFriends = make(map[int64]struct{}, len(snapshot.relations))
 		s.pearlFriendOrder = nil
 	}
-	for _, relation := range parsed {
+	for _, relation := range snapshot.relations {
 		var peer int64
 		switch {
 		case relation.UID0 == s.pearlFriendOwner:

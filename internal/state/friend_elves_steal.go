@@ -143,13 +143,12 @@ func (s *State) NoteFriendStealUsed(uid int64, usedBefore int32, usedBeforeObser
 }
 
 func (s *State) noteFriendStealUsedLocked(uid int64, usedBefore int32, usedBeforeObserved bool, now time.Time) {
-	if !usedBeforeObserved || !s.frdStealObserved || !frdStealMapFresh(s.frdStealRTimeMs, now) {
+	if !usedBeforeObserved {
 		return
 	}
-	if s.frdStealMap == nil {
-		s.frdStealMap = make(map[int64]int32)
+	if day := calendarDayID(now); day != s.frdStealAckDay {
+		s.frdStealAckDay = day
+		s.frdStealAckUsed = make(map[int64]int32)
 	}
-	if minimum := usedBefore + 1; s.frdStealMap[uid] < minimum {
-		s.frdStealMap[uid] = minimum
-	}
+	s.frdStealAckUsed[uid] = max(s.frdStealAckUsed[uid], usedBefore+1)
 }

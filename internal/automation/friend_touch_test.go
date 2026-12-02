@@ -96,6 +96,60 @@ func TestFriendTouchVerifiesFeatureBeforeAvailability(t *testing.T) {
 	}
 }
 
+func TestFriendTouchUsesFreeAttemptAfterConfirmedDayChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, extraPlot string
+		pick            bool
+	}{
+		{"ordinary flowers", "", true},
+		{"whole garden has elf", `,"13":{"0":23001,"1":3,"2":1,"6":7001}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			now := time.Now()
+			s.ApplyV([]byte(fmt.Sprintf(`{"7":{"0":{"0":100}},"24":{"0":{"0":100,"9":%d},"1":[{"0":100,"1":2001}]},"28":{"5":[{"0":2001,"1":"好友","4":20}]},"110":{"1":{"2001":{"0":1}}},"111":{"0":{"1":{"2001":10},"3":%d}},"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}%s}}}}`, now.UnixMilli(), now.AddDate(0, 0, -1).UnixMilli(), tc.extraPlot)))
+			policy := &pb.FriendStealPolicy{Enabled: true, AutoBuyTimes: true, FriendCounts: map[int64]int32{2001: 1}}
+			op, ok := PlanOneFriendTouch(s, policy, now)
+			if tc.pick != (ok && op.Kind == clientproto.RPCFrdStealSteal.String()) {
+				t.Fatalf("unexpected operation: %+v", op)
+			}
+			if tc.pick {
+				if op.FriendVisitObservedAtMs <= 0 {
+					t.Fatal("ready pick lost its garden observation")
+				}
+				if err := ValidateFriendTouchMutation(s, policy, &op, now); err != nil {
+					t.Fatal(err)
+				}
+				s.NoteFriendStealSuccess(2001, 11, 0, true, now)
+				if err := ValidateFriendTouchMutation(s, policy, &op, now); err == nil {
+					t.Fatal("quota consumed but pick still allowed")
+				}
+			}
+		})
+	}
+}
+
+func TestFriendTouchRechecksOpenReadyGardenBeforeItsSnapshotExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := state.New()
+		policy := &pb.FriendStealPolicy{Enabled: true}
+		applyFriendTouchFixture(s, []int64{2001, 2002}, map[int64]bool{2001: true}, nil)
+		time.Sleep(29 * time.Second)
+		s.ApplyV([]byte(`{"133":{"0":{"0":2001,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`))
+		visit := time.Now().UnixMilli()
+		time.Sleep(2 * time.Second)
+		op, ok := PlanOneFriendTouch(s, policy, time.Now())
+		if !ok || op.Kind != clientproto.RPCFrdExtGetFrdOtherInfoByUids.String() || op.TargetUIDs[0] != 2001 || op.FriendVisitObservedAtMs != visit {
+			t.Fatalf("expected focused status recheck: %+v", op)
+		}
+		s.ApplyV([]byte(`{"110":{"1":{"2001":{"0":1}}}}`))
+		op, ok = PlanOneFriendTouch(s, policy, time.Now())
+		if !ok || op.Kind != clientproto.RPCFrdStealSteal.String() || op.TargetUID != 2001 || op.FriendVisitObservedAtMs != visit {
+			t.Fatalf("expected continuation in the same garden: %+v", op)
+		}
+	})
+}
+
 func TestFriendTouchRoundRobinWith139Friends(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := state.New()
@@ -381,14 +435,15 @@ func TestFriendTouchValuePreferenceWithOneAttempt(t *testing.T) {
 	}{
 		{"default reserves attempt", nil, 0, 12},
 		{"enabled reserves attempt", new(true), 0, 12},
-		{"disabled picks mature flower", new(false), 11, 0},
+		{"disabled picks highest-priced mature flower", new(false), 13, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := state.New()
 			now := applyFriendTouchFixture(s, []int64{2001}, map[int64]bool{2001: true}, map[int64]int32{2001: 9})
 			policy := &pb.FriendStealPolicy{Enabled: true, PrioritizeValue: tc.preference}
 			s.ApplyV([]byte(fmt.Sprintf(`{"133":{"0":{"0":2001,"1":{
-				"11":{"0":23001,"1":3,"2":1},"12":{"0":23011,"1":2,"2":1,"5":%d}
+				"11":{"0":23001,"1":3,"2":1},"12":{"0":23020,"1":2,"2":1,"5":%d},
+				"13":{"0":23011,"1":3,"2":1}
 			}}}}`, now.Add(time.Minute).UnixMilli())))
 			pick, wait := FriendTouchVisitChoice(s, policy, s.FriendTouch(now), now)
 			if pick.LandID != tc.wantPick || wait.LandID != tc.wantWait {
@@ -472,6 +527,45 @@ func TestFriendTouchAutoBuyIsReachableAndCostsFriendCoin(t *testing.T) {
 	}
 	if op, ok := PlanOneFriendTouch(s, policy, now); ok {
 		t.Fatalf("buying an attempt for a mixed garden: %+v", op)
+	}
+}
+
+func TestFriendTouchSyncsAmbiguousPurchaseWithoutBlockingFreePicks(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		otherCanPick bool
+		openGarden   int64
+	}{
+		{"only paid target is available", false, 2001},
+		{"other friend has a free pick", true, 2002},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := state.New()
+			policy := &pb.FriendStealPolicy{Enabled: true, AutoBuyTimes: true, MaxBuyPerFriend: 1}
+			now := applyFriendTouchFixture(s, []int64{2001, 2002}, map[int64]bool{2001: true, 2002: tc.otherCanPick}, map[int64]int32{2001: 10})
+			s.ApplyV([]byte(fmt.Sprintf(`{"7":{"0":{"0":100,"32":{"1305":5}}},"133":{"0":{"0":%d,"1":{"11":{"0":23001,"1":3,"2":1}}}}}`, tc.openGarden)))
+			s.NoteFriendStealPurchase(2001, 4, true, now.AddDate(0, 0, -1), now, []byte(`{}`))
+
+			ops := friendTouchOperations(s, policy, now)
+			if tc.otherCanPick {
+				if len(ops) == 0 || ops[0].Kind != clientproto.RPCFrdStealSteal.String() || ops[0].TargetUID != 2002 {
+					t.Fatalf("missing preferred free pick: %+v", ops)
+				}
+				if err := ValidateFriendTouchMutation(s, policy, &ops[0], now); err != nil {
+					t.Fatalf("free pick failed its send-time checks: %v", err)
+				}
+				ops = ops[1:]
+			}
+			if len(ops) != 1 || ops[0].Kind != clientproto.RPCFrdEnter.String() || !ops[0].Executable || len(ops[0].ItemCost) != 0 {
+				t.Fatalf("expected one read-only relation sync while purchase is unconfirmed: %+v", ops)
+			}
+
+			s.ApplyV([]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d,"104":{"2001":1}},"1":[{"0":100,"1":2001},{"0":100,"1":2002}]}}`, now.UnixMilli())))
+			ops = friendTouchOperations(s, policy, now)
+			if len(ops) != 1 || ops[0].Kind != clientproto.RPCFrdStealSteal.String() || ops[0].TargetUID != tc.openGarden {
+				t.Fatalf("expected a pick after authoritative relation sync: %+v", ops)
+			}
+		})
 	}
 }
 

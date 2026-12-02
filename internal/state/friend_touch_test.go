@@ -2,11 +2,130 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestFriendStealQuotaAtShanghaiMidnight(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, gameDayLocation())
+	today := now.UnixMilli()
+	yesterday := today - 1
+	for _, tc := range []struct {
+		name              string
+		usedDate, buyDate int64
+		wantUsed          int32
+		known             bool
+	}{
+		{"same day", today, today, 7, true},
+		{"day changed", yesterday, today, 0, true},
+		{"both dates old", yesterday, yesterday, 0, false},
+		{"missing date", 0, today, 0, false},
+		{"seconds instead of milliseconds", now.Unix(), today, 0, false},
+		{"future day", today + 86400000, today, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			s.ApplyV([]byte(fmt.Sprintf(`{"7":{"0":{"0":100}},"24":{"0":{"0":100,"9":%d,"104":{"2001":2}},"1":[{"0":100,"1":2001}]},"111":{"0":{"1":{"2001":7},"3":%d}}}`, tc.buyDate, tc.usedDate)))
+			used, _, known, _ := s.FriendStealCounters(2001, now)
+			view, rows := s.FriendTouch(now), s.FriendTouchFriends(now)
+			if known != tc.known || used != tc.wantUsed || view.UsedQuotaKnown != known || view.StealMap[2001] != used ||
+				len(rows) != 1 || rows[0].QuotaObserved != known || (known && rows[0].StealLeft != 12-used) {
+				t.Fatalf("used=%d known=%t view=%+v rows=%+v", used, known, view, rows)
+			}
+		})
+	}
+}
+
+func TestFriendStealAcknowledgedUsageSurvivesRolloverReplies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(NextCalendarDayReset(time.Now())))
+		s := New()
+		now := time.Now().In(gameDayLocation())
+		today, yesterday := now.UnixMilli(), now.AddDate(0, 0, -1).UnixMilli()
+		s.ApplyV([]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d},"1":[]}}`, today)))
+		prior := []byte(fmt.Sprintf(`{"111":{"0":{"1":{"2001":9,"2002":6},"3":%d}}}`, yesterday))
+		s.ApplyV(prior)
+		s.NoteFriendStealSuccess(2001, 11, 0, true, now)
+		for _, tc := range []struct {
+			name, reply string
+			used        int32
+		}{
+			{"empty delta", "{}", 1},
+			{"repeated prior day", string(prior), 1},
+			{"server confirms today", fmt.Sprintf(`{"111":{"0":{"1":{"2001":3},"3":%d}}}`, today), 3},
+			{"late prior-day reply", string(prior), 3},
+		} {
+			s.ApplyV([]byte(tc.reply))
+			used, _, known, _ := s.FriendStealCounters(2001, now)
+			view := s.FriendTouch(now)
+			if !known || used != tc.used || view.StealMap[2001] != used || view.StealMap[2002] != 0 {
+				t.Fatalf("%s: counters=%d view=%v", tc.name, used, view.StealMap)
+			}
+		}
+		time.Sleep(time.Until(NextCalendarDayReset(now)))
+		next := time.Now()
+		s.ApplyV([]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d},"1":[]}}`, next.UnixMilli())))
+		if used, _, known, _ := s.FriendStealCounters(2001, next); !known || used != 0 {
+			t.Fatalf("next day's usage=%d known=%t", used, known)
+		}
+	})
+}
+
+func TestFriendStealUsageSnapshotsOutOfOrder(t *testing.T) {
+	type snapshot struct {
+		day, used int
+	}
+	for _, tc := range []struct {
+		name         string
+		haveRelation bool
+		relationDay  int
+		snapshots    []snapshot
+		wantUsed     int32
+	}{
+		{"late snapshot before relation refresh", true, -1, []snapshot{{0, 10}, {-1, 2}}, 10},
+		{"late snapshot without relation", false, 0, []snapshot{{0, 10}, {-1, 2}}, 10},
+		{"future snapshot after confirmed usage", true, -1, []snapshot{{0, 10}, {1, 5}}, 10},
+		{"future then late snapshot after confirmed usage", true, -1, []snapshot{{0, 10}, {1, 5}, {-1, 2}}, 10},
+		{"correct future-dated usage and relation", true, 1, []snapshot{{1, 10}, {0, 2}}, 2},
+		{"same-day correction", true, -1, []snapshot{{0, 10}, {0, 2}}, 2},
+		{"new day replaces yesterday", true, -1, []snapshot{{-1, 10}, {0, 2}}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Until(NextCalendarDayReset(time.Now())))
+				now := time.Now().In(gameDayLocation())
+				s := New()
+				s.ApplyV([]byte(`{"7":{"0":{"0":100}}}`))
+				applyRelation := func(day int) {
+					ms := now.AddDate(0, 0, day).UnixMilli()
+					s.ApplyV([]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d},"1":[{"0":100,"1":2001}]}}`, ms)))
+				}
+				applyUsage := func(day, count int) {
+					ms := now.AddDate(0, 0, day).UnixMilli()
+					s.ApplyV([]byte(fmt.Sprintf(`{"111":{"0":{"1":{"2001":%d},"3":%d}}}`, count, ms)))
+				}
+				if tc.haveRelation {
+					applyRelation(tc.relationDay)
+				}
+				for _, snap := range tc.snapshots {
+					applyUsage(snap.day, snap.used)
+				}
+				if used, _, known, _ := s.FriendStealCounters(2001, now); !known || used != tc.wantUsed {
+					t.Fatalf("before relation refresh: used=%d known=%t, want %d", used, known, tc.wantUsed)
+				}
+				applyRelation(0)
+				rows := s.FriendTouchFriends(now)
+				if len(rows) != 1 || !rows[0].QuotaObserved || rows[0].StealLeft != 10-tc.wantUsed {
+					t.Fatalf("after relation refresh: rows=%+v, want %d left", rows, 10-tc.wantUsed)
+				}
+			})
+		})
+	}
+}
 
 func TestApplyFrdStealAndFriendTouchFriends(t *testing.T) {
 	s := New()
@@ -106,26 +225,17 @@ func TestFriendStealCandidatesRankOnePickByBaseSaleGold(t *testing.T) {
 	}
 }
 
-func TestFriendStealMaturePicksWithDifferentPrices(t *testing.T) {
+func TestFriendStealMatureOnlyRanksByValue(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
 	lands := map[int32]LandView{
 		1: {FlowerID: 23001, State: 3, Lvl: 1},
 		2: {FlowerID: 23011, State: 3, Lvl: 1},
+		3: {FlowerID: 23020, State: 2, Lvl: 1, NextTimeMs: now.Add(time.Minute).UnixMilli()},
 	}
 	stock := map[int32]int32{23011: 10}
-	for _, tc := range []struct {
-		name      string
-		selection FriendStealSelection
-		wantLand  int32
-	}{
-		{"rank by sale price", FriendStealSelection{}, 2},
-		{"rank by stock at equal quality", FriendStealSelection{MatureOnly: true}, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			id, ok := PickFriendStealLandIDWithSelection(lands, stock, 100, time.Now(), tc.selection)
-			if !ok || id != tc.wantLand {
-				t.Fatalf("picked plot %d (%v), want %d", id, ok, tc.wantLand)
-			}
-		})
+	choices := FriendStealCandidates(lands, stock, 100, now, FriendStealSelection{MatureOnly: true})
+	if len(choices) != 2 || choices[0].LandID != 2 || choices[1].LandID != 1 {
+		t.Fatalf("expected mature plots in descending price order, got %v", choices)
 	}
 }
 
@@ -337,7 +447,7 @@ func TestFriendStealSuccessReconcilesOmittedDelta(t *testing.T) {
 		t.Fatalf("unexpected counters before reconcile: %d/%d %v/%v", used, bought, usedObserved, boughtObserved)
 	}
 	s.NoteFriendStealSuccess(2001, 11, used, usedObserved, now)
-	s.NoteFriendStealPurchase(2001, bought, boughtObserved, now)
+	s.NoteFriendStealPurchase(2001, bought, boughtObserved, now, now, nil)
 	used, bought, _, _ = s.FriendStealCounters(2001, now)
 	if used != 3 || bought != 1 {
 		t.Fatalf("omitted deltas not reconciled: used=%d bought=%d", used, bought)

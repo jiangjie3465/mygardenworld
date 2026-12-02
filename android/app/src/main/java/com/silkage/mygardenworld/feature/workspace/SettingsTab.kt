@@ -433,7 +433,7 @@ private fun LazyListScope.gardenSection(policy: Policy, workspace: WorkspaceUiSt
         SectionCard("好友摸花", defaultOpen = false) {
             Note("标记为「固定跳过」的好友，普通花和花灵都不摸，也不兑换次数。对其他好友，自动摸花只要发现一块地带花灵，就跳过整个花园。")
             StatusSwitchRow("自动摸花", f.enabled, editable, status = settingStatus(workspace.capabilities, "plant.friend_steal")) { v -> edit { it.friendSteal { enabled = v } } }
-            SwitchRow("优先摸高价值花", !f.hasPrioritizeValue() || f.prioritizeValue, editable, "开启后会为今天成熟的高价花预留次数。关闭后只摸当前成熟的花，优先选品质高、库存少的。") { v -> edit { it.friendSteal { prioritizeValue = v } } }
+            SwitchRow("为高价花留次数", !f.hasPrioritizeValue() || f.prioritizeValue, editable, "成熟的花按售价从高到低选。开启后可为当天稍后成熟的更贵花预留次数。") { v -> edit { it.friendSteal { prioritizeValue = v } } }
             SegmentedRow("好友范围", friendMode, FRIEND_MODES, editable) { v -> edit { it.friendSteal { setFriendMode(v) } } }
             SegmentedRow("鲜花范围", flowerMode, SELECTION_MODES, editable) { v -> edit { it.friendSteal { mode = v } } }
             when (flowerMode) {

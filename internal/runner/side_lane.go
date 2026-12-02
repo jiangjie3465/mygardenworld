@@ -102,6 +102,7 @@ func (r *Runner) selectRunnableOperation(candidates []automation.PlannedOp, now 
 
 	firstFarm := -1
 	firstDueSide := -1
+	var oldestDue time.Time
 	for i := range runnable {
 		entry := runnable[i]
 		if entry.op.Lane == automation.LaneFarm && firstFarm < 0 {
@@ -111,9 +112,18 @@ func (r *Runner) selectRunnableOperation(candidates []automation.PlannedOp, now 
 			continue
 		}
 		firstWait := r.sideLaneFirstWait[entry.scope]
+		// An open garden has already received a Side turn. Its follow-up can
+		// use the next eligible turn before the 30s garden snapshot expires.
+		// Older waiting scopes, required Farm turns, pacing and preflight still apply.
+		if ms := entry.op.FriendVisitObservedAtMs; ms > 0 {
+			if inherited := time.UnixMilli(ms).Add(-sideLaneMaxWait); inherited.Before(firstWait) {
+				firstWait = inherited
+			}
+		}
 		if !firstWait.IsZero() && !now.Before(firstWait.Add(sideLaneMaxWait)) &&
-			(firstDueSide < 0 || firstWait.Before(r.sideLaneFirstWait[runnable[firstDueSide].scope])) {
+			(firstDueSide < 0 || firstWait.Before(oldestDue)) {
 			firstDueSide = i
+			oldestDue = firstWait
 		}
 	}
 

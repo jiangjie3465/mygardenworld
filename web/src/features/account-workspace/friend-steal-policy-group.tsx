@@ -57,8 +57,8 @@ export default function FriendStealPolicyGroup({
           status={settingStatusForCapability(capabilities, "plant.friend_steal")}
         />
         <ToggleRow
-          label="优先摸高价值花"
-          description="开启后会为今天成熟的高价花预留次数。关闭后只摸当前成熟的花，优先选品质高、库存少的。"
+          label="为高价花留次数"
+          description="成熟的花按售价从高到低选。开启后可为当天稍后成熟的更贵花预留次数。"
           checked={policy?.prioritizeValue ?? true}
           onChange={(prioritizeValue) => onChange({ prioritizeValue })}
         />

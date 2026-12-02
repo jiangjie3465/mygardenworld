@@ -53,13 +53,17 @@ func friendTouchOperations(s *state.State, policy *pb.FriendStealPolicy, now tim
 	if !view.FriendsObserved {
 		return []PlannedOp{friendTouchSyncOp(clientproto.RPCFrdEnter.String(), goal, "friend", "好友列表未同步，先拉取服务端好友关系", nil, friendTouchPriority+6)}
 	}
+	var purchaseSync []PlannedOp
+	if view.PurchaseQuotaSyncPending {
+		purchaseSync = []PlannedOp{friendTouchSyncOp(clientproto.RPCFrdEnter.String(), goal, "friend", "跨日购买摸花次数待确认，重新同步好友关系", nil, friendTouchPriority-1)}
+	}
 
 	targets := friendTouchTargets(policy, view, cfg, now)
 	if len(targets) == 0 {
-		return nil
+		return purchaseSync
 	}
-	if !FriendTouchStealMapFresh(view, now) {
-		return []PlannedOp{friendTouchVerificationOp(goal)}
+	if !view.UsedQuotaKnown {
+		return append(purchaseSync, friendTouchVerificationOp(goal))
 	}
 
 	inventory := s.Inventory()
@@ -103,8 +107,9 @@ func friendTouchOperations(s *state.State, policy *pb.FriendStealPolicy, now tim
 			break
 		}
 	}
+	ops = append(ops, purchaseSync...)
 	if uids := friendTouchOtherInfoUIDs(view, targets, now); len(uids) > 0 {
-		priority := friendTouchPriority - 1
+		sync := friendTouchSyncOp(clientproto.RPCFrdExtGetFrdOtherInfoByUids.String(), goal, "availability", "分批轮查好友可摸状态", firstUIDs(uids), friendTouchPriority-1)
 		uid := uids[0]
 		if friendTouchVisitFresh(view, uid, now) && (len(ops) == 0 || !friendTouchMaturityDue(view, ops[0].TargetUID, now)) {
 			for _, target := range targets {
@@ -113,12 +118,13 @@ func friendTouchOperations(s *state.State, policy *pb.FriendStealPolicy, now tim
 				}
 				_, budget := friendTouchAttempts(policy, cfg, view, inventory, target, now)
 				if pick, _ := friendTouchGardenChoice(view, inventory, s.RoleID(), now, selection, budget); pick.LandID != 0 {
-					priority = friendTouchPriority + 4
+					sync.Priority = friendTouchPriority + 4
+					sync.FriendVisitObservedAtMs = view.VisitObservedAtMs
 				}
 				break
 			}
 		}
-		ops = append(ops, friendTouchSyncOp(clientproto.RPCFrdExtGetFrdOtherInfoByUids.String(), goal, "availability", "分批轮查好友可摸状态", firstUIDs(uids), priority))
+		ops = append(ops, sync)
 	}
 	if uids := friendTouchProfileUIDs(view, targets); len(uids) > 0 {
 		ops = append(ops, friendTouchSyncOp(clientproto.RPCOpptGetDetailOppts.String(), goal, "profile", "同步好友名称", firstUIDs(uids), friendTouchPriority-2))
@@ -154,6 +160,7 @@ func friendTouchPickOp(goal Goal, view state.FriendTouchView, target friendTouch
 		planned.OperationID = planned.Kind + ":" + strconv.FormatInt(target.UID, 10) + ":" + strconv.FormatInt(int64(pick.LandID), 10)
 	}
 	planned.TargetUID = target.UID
+	planned.FriendVisitObservedAtMs = view.VisitObservedAtMs
 	planned.TargetID = pick.LandID
 	planned.FlowerID = pick.FlowerID
 	planned.Count = 1
@@ -319,7 +326,7 @@ func FriendTouchFlowerLabel(flower state.FriendStealCandidate) string {
 // same allocation that is rechecked immediately before a pick or purchase.
 func FriendTouchVisitChoice(s *state.State, policy *pb.FriendStealPolicy, view state.FriendTouchView, now time.Time) (pick, wait state.FriendStealCandidate) {
 	cfg, ok := state.FriendTouchConfigFromCatalog()
-	if s == nil || !ok || !policy.GetEnabled() || !FriendTouchStealMapFresh(view, now) || !friendTouchVisitFresh(view, view.VisitUID, now) {
+	if s == nil || !ok || !policy.GetEnabled() || !view.UsedQuotaKnown || !friendTouchVisitFresh(view, view.VisitUID, now) {
 		return pick, wait
 	}
 	for _, target := range friendTouchTargets(policy, view, cfg, now) {
@@ -479,7 +486,7 @@ func ValidateFriendTouchMutation(s *state.State, policy *pb.FriendStealPolicy, q
 	}
 	view := s.FriendTouch(now)
 	uid := queued.TargetUID
-	if !view.FriendsObserved || !FriendTouchStealMapFresh(view, now) || !friendTouchAvailabilityFresh(view, uid, now) ||
+	if !view.FriendsObserved || !view.UsedQuotaKnown || !friendTouchAvailabilityFresh(view, uid, now) ||
 		!view.OtherInfo[uid].IsSteal || !friendTouchVisitFresh(view, uid, now) {
 		return fmt.Errorf("好友摸花前置状态已变化")
 	}

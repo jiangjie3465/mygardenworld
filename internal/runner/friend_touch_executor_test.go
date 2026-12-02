@@ -12,7 +12,99 @@ import (
 	"github.com/SilkageNet/mygardenworld/internal/automation"
 	"github.com/SilkageNet/mygardenworld/internal/babigame"
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
+	"github.com/SilkageNet/mygardenworld/internal/state"
 )
+
+func friendPurchaseSnapshot(at time.Time, bought int32) []byte {
+	return []byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d,"104":{"2001":%d}},"1":[{"0":100,"1":2001}]}}`, at.UnixMilli(), bought))
+}
+
+func TestFriendPurchaseACKUsesOnlyItsCalendarDay(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		crosses   bool
+		reply     int32 // -1 means empty ACK
+		want      int32
+		wantKnown bool
+	}{
+		{"same day empty ACK", false, -1, 5, true},
+		{"same day delayed count", false, 4, 5, true},
+		{"same day authoritative count", false, 6, 6, true},
+		{"midnight server reports one", true, 1, 1, true},
+		{"midnight server reports zero", true, 0, 0, true},
+		{"midnight empty ACK", true, -1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			started := now
+			if tc.crosses {
+				started = now.Add(-24 * time.Hour)
+			}
+			r := newOperationEventTestRunner()
+			r.state.ApplyV([]byte(`{"7":{"0":{"0":100}}}`))
+			r.state.ApplyV(friendPurchaseSnapshot(started, 4))
+			_, bought, _, observed := r.state.FriendStealCounters(2001, started)
+			if !observed || bought != 4 {
+				t.Fatalf("before purchase got %d, known=%v", bought, observed)
+			}
+			reply := []byte(`{}`)
+			if tc.reply >= 0 {
+				reply = friendPurchaseSnapshot(now, tc.reply)
+			}
+			r.state.ApplyV(reply)
+			r.handleOperationSuccess(t.Context(), operationResult{
+				operationAttempt: operationAttempt{
+					op:        &automation.PlannedOp{Kind: clientproto.RPCFrdExtBuyStealCnt.String(), TargetUID: 2001, Count: 1},
+					startedAt: started, friendStealBoughtBefore: bought, friendStealBoughtBeforeSet: observed,
+				},
+				finishedAt: now, raw: reply,
+			})
+			if _, got, _, known := r.state.FriendStealCounters(2001, now); got != tc.want || known != tc.wantKnown {
+				t.Fatalf("after purchase got %d, known=%v; want %d, known=%v", got, known, tc.want, tc.wantKnown)
+			}
+		})
+	}
+}
+
+func TestFriendPurchaseAcrossMidnightNeedsConfirmationAfterEmptyACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		midnight := state.NextCalendarDayReset(time.Now())
+		time.Sleep(time.Until(midnight.Add(-time.Second)))
+		started := time.Now()
+		r := newOperationEventTestRunner()
+		r.state.ApplyV([]byte(`{"7":{"0":{"0":100}}}`))
+		r.state.ApplyV(friendPurchaseSnapshot(started, 4))
+		r.state.ApplyV([]byte(fmt.Sprintf(`{"111":{"0":{"0":100,"1":{"2001":14},"3":%d}}}`, started.UnixMilli())))
+		time.Sleep(time.Second)
+		now := time.Now()
+		r.state.ApplyV(friendPurchaseSnapshot(now, 0))
+		result := operationResult{
+			operationAttempt: operationAttempt{
+				op:        &automation.PlannedOp{Kind: clientproto.RPCFrdExtBuyStealCnt.String(), TargetUID: 2001, Count: 1},
+				startedAt: started, friendStealBoughtBefore: 4, friendStealBoughtBeforeSet: true,
+			},
+			finishedAt: now, raw: []byte(`{}`),
+		}
+		r.handleOperationSuccess(t.Context(), result)
+		for _, raw := range [][]byte{
+			nil, friendPurchaseSnapshot(started, 5),
+			[]byte(`{"24":{"0":{"0":100,"104":{"2001":5}},"1":[]}}`),
+			[]byte(fmt.Sprintf(`{"24":{"0":{"0":999,"9":%d,"104":{"2001":5}},"1":[]}}`, now.UnixMilli())),
+			[]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d,"104":[]},"1":[]}}`, now.UnixMilli())),
+		} {
+			r.state.ApplyV(raw)
+			view := r.state.FriendTouch(now)
+			if _, bought, _, known := r.state.FriendStealCounters(2001, now); bought != 0 || known || !view.PurchaseQuotaSyncPending || view.StealCntBuyObserved {
+				t.Fatalf("purchase no longer fenced after %s: got %d, known=%v, pending=%v", raw, bought, known, view.PurchaseQuotaSyncPending)
+			}
+		}
+		r.state.ApplyV(friendPurchaseSnapshot(now, 1))
+		view := r.state.FriendTouch(now)
+		if _, bought, _, known := r.state.FriendStealCounters(2001, now); !known || bought != 1 || view.PurchaseQuotaSyncPending {
+			t.Fatalf("fresh snapshot must settle purchase: got %d, known=%v, pending=%v", bought, known, view.PurchaseQuotaSyncPending)
+		}
+	})
+}
 
 func TestQueuedFriendPickingRejectsFixedExclusionsBeforeSend(t *testing.T) {
 	for _, friend := range []struct {

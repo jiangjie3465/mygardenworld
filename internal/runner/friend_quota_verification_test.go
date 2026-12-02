@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	pb "github.com/SilkageNet/mygardenworld/gen/mygardenworld/v1"
 	"github.com/SilkageNet/mygardenworld/internal/automation"
 	"github.com/SilkageNet/mygardenworld/internal/babigame/clientproto"
 )
@@ -23,7 +24,7 @@ func TestFriendQuotaVerificationMissingStateDefersOnlyThatRPC(t *testing.T) {
 	}{
 		{"empty ACK", `{}`, "missing", "missing", "missing", "missing"},
 		{"explicit empty map without day", `{"111":{"0":{"1":{}}}}`, "object(1)", "object(1)", "object(0)", "missing"},
-		{"stale reset", fmt.Sprintf(`{"111":{"0":{"0":987654321,"1":{"987654321":2},"3":%d}}}`, now.Add(-24*time.Hour).UnixMilli()), "object(1)", "object(3)", "object(1)", "number"},
+		{"future reset", fmt.Sprintf(`{"111":{"0":{"0":987654321,"1":{"987654321":2},"3":%d}}}`, now.Add(24*time.Hour).UnixMilli()), "object(1)", "object(3)", "object(1)", "number"},
 		{"unreadable date", `{"111":{"0":{"1":null,"3":"sensitive-value"}},"7":{"secret":"sensitive-value"}}`, "object(1)", "object(2)", "null", "string"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,5 +87,62 @@ func TestFriendQuotaRecordsLatestStartupEvidence(t *testing.T) {
 	r.observeStartupFriendQuota(login, []byte(`{}`))
 	if got := r.startupFriendQuota; got.Source != login || got.Record != "missing" || got.ResetDay != "" {
 		t.Fatalf("stale previous session evidence: %+v", got)
+	}
+}
+
+func TestFriendPurchaseRelationVerificationBacksOffUntilConfirmed(t *testing.T) {
+	r := newOperationEventTestRunner()
+	r.bus = NewBus()
+	now := time.Date(2026, 12, 2, 0, 0, 1, 0, time.FixedZone("Asia/Shanghai", 8*60*60))
+	policy := &pb.FriendStealPolicy{Enabled: true, AutoBuyTimes: true}
+	r.state.ApplyV([]byte(`{"7":{"0":{"0":100}},"24":{"0":{"0":100},"1":[]}}`))
+	if op, ok := automation.PlanOneFriendTouch(r.state, policy, now); ok {
+		t.Fatalf("ordinary startup without purchase evidence planned %+v", op)
+	}
+	r.state.NoteFriendStealPurchase(2001, 4, true, now.AddDate(0, 0, -1), now, []byte(`{}`))
+	op, ok := automation.PlanOneFriendTouch(r.state, policy, now)
+	if !ok || op.Kind != clientproto.RPCFrdEnter.String() {
+		t.Fatalf("expected relation refresh for ambiguous purchase: %+v", op)
+	}
+	req, err := pearlFriendSyncRequest(&op)
+	if err != nil || req.NeedFriendList != 1 {
+		t.Fatalf("invalid read-only relation request: req=%+v err=%v", req, err)
+	}
+	pick := &automation.PlannedOp{Kind: clientproto.RPCFrdStealSteal.String(), Lane: automation.LaneSide}
+	for _, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 10 * time.Minute, 10 * time.Minute} {
+		r.handleOperationSuccess(t.Context(), operationResult{operationAttempt: operationAttempt{op: &op}, finishedAt: now, raw: []byte(`{}`)})
+		cd, cooling := r.operationCoolingDown(&op, now)
+		if !cooling || cd.Until.Sub(now) != delay || r.bus.recentEvents[len(r.bus.recentEvents)-1].Kind != "operation_deferred" {
+			t.Fatalf("cooldown=%+v, want delay=%v and deferred event", cd, delay)
+		}
+		if _, blocked := r.operationCoolingDown(pick, now); blocked {
+			t.Fatal("purchase verification blocked an independent pick")
+		}
+		now = cd.Until
+	}
+	raw := []byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d,"104":{"2001":1}},"1":[]}}`, now.UnixMilli()))
+	r.state.ApplyV(raw)
+	r.handleOperationSuccess(t.Context(), operationResult{operationAttempt: operationAttempt{op: &op}, finishedAt: now, raw: raw})
+	if _, exists := r.operationCooldowns[operationCooldownKey(&op)]; exists || r.bus.recentEvents[len(r.bus.recentEvents)-1].Kind != "operation_ack" {
+		t.Fatal("authoritative response failed to clear verification backoff")
+	}
+	if op, ok := automation.PlanOneFriendTouch(r.state, policy, now); ok {
+		t.Fatalf("unexpected sync after purchase reconciliation: %+v", op)
+	}
+}
+
+func TestFriendPickAckAcrossMidnight(t *testing.T) {
+	now := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+	r := newOperationEventTestRunner()
+	r.state.ApplyV([]byte(fmt.Sprintf(`{"24":{"0":{"0":100,"9":%d},"1":[]},"111":{"0":{"1":{"2001":9},"3":%d}}}`, now.UnixMilli(), now.UnixMilli()-1)))
+	r.handleOperationSuccess(t.Context(), operationResult{
+		operationAttempt: operationAttempt{
+			op:        &automation.PlannedOp{Kind: clientproto.RPCFrdStealSteal.String(), Action: "steal", TargetUID: 2001, TargetID: 11},
+			startedAt: now.Add(-time.Second), friendStealUsedBefore: 9, friendStealUsedBeforeSet: true,
+		},
+		finishedAt: now, raw: []byte(`{}`),
+	})
+	if used, _, known, _ := r.state.FriendStealCounters(2001, now); !known || used != 1 {
+		t.Fatalf("post-midnight used=%d known=%t", used, known)
 	}
 }

@@ -9,6 +9,31 @@ import (
 	"github.com/SilkageNet/mygardenworld/internal/babigame"
 )
 
+func TestSideLaneFinishesObservedFriendGarden(t *testing.T) {
+	now := time.Date(2026, 12, 2, 7, 0, 0, 0, time.UTC)
+	farm := runnableLaneOp("farm.harvest", automation.LaneFarm, "")
+	refresh := runnableLaneOp("refresh", automation.LaneSide, "")
+	for _, tc := range []struct{ kind, action string }{
+		{"frdSteal.steal", "steal"},
+		{"frdExt.getFrdOtherInfoByUids", "sync"},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			r := newSideLaneTestRunner()
+			next := runnableLaneOp(tc.kind, automation.LaneSide, "")
+			next.FeatureID, next.Action = "plant.friend_steal", tc.action
+			next.FriendVisitObservedAtMs = now.Add(-time.Second).UnixMilli()
+			r.sideLaneFirstWait[refresh.OperationID] = now.Add(-sideLaneMaxWait)
+			r.sideLaneFarmTurn = true
+			ops := []automation.PlannedOp{farm, refresh, next}
+			assertSelectedOperation(t, r.selectRunnableOperation(ops, now), farm.OperationID)
+			assertSelectedOperation(t, r.selectRunnableOperation(ops, now.Add(4*time.Second)), next.OperationID)
+			r.setSideOperationCooldown(&next, now, errors.New("retry later"), "", time.Minute)
+			assertSelectedOperation(t, r.selectRunnableOperation(ops, now.Add(8*time.Second)), farm.OperationID)
+			assertSelectedOperation(t, r.selectRunnableOperation(ops, now.Add(12*time.Second)), refresh.OperationID)
+		})
+	}
+}
+
 func TestSideLaneRaceSyncPreemptsFarm(t *testing.T) {
 	now := time.Date(2026, 7, 12, 11, 5, 0, 0, time.UTC)
 	r := newSideLaneTestRunner()
