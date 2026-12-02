@@ -28,6 +28,7 @@ A small cloud for your garden. A self-hosted automation prototype with a built-i
 - **One daemon, one dashboard.** Manage automation, account status, and logs from your browser.
 - **Two supported channels.** iOS account login and Alipay QR authorization.
 - **Your accounts stay yours.** Per-user account isolation, reusable JSON policies, and personal notifications.
+- **Friend flower picking.** In each eligible garden, the daemon picks the most valuable ripe flower first. Enable “为高价花留次数” to save attempts for more valuable flowers that will ripen before midnight in Shanghai. A garden with a flower spirit or a record of a spirit pick is skipped in full.
 
 ## Quick start
 
@@ -81,6 +82,6 @@ Questions, ideas, and thoughtful feedback are welcome in [Issues](https://github
 
 ## Development
 
-Use **Go 1.27.2**, **Node.js 22**, and **pnpm 10**. Start with `pnpm --dir web install --frozen-lockfile`, then run `make check` for the quality checks.
+Use **Go 1.27.3**, **Node.js 22**, and **pnpm 10**. Start with `pnpm --dir web install --frozen-lockfile`, then run `make check` for the quality checks.
 
-See [AGENTS.md](AGENTS.md) for contributor guidance and [third-party notices](THIRD_PARTY_NOTICES.md) for dependency acknowledgments.
+Contributor guidance, Android release and verification notes, and dependency acknowledgments are available in [AGENTS.md](AGENTS.md), [android.md](android.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
