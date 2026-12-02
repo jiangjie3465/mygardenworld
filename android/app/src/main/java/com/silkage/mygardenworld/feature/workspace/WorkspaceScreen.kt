@@ -17,6 +17,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,6 +35,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -113,6 +117,27 @@ fun WorkspaceScreen(viewModel: WorkspaceViewModel, onBack: () -> Unit) {
             if (banner.isNotBlank()) ErrorBanner(banner, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             MaintenanceBanner(workspace.maintenance, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             val deleting = Format.accountDeleting(account, status)
+            if (!deleting && (tab == WorkspaceTab.BASIC || tab == WorkspaceTab.GARDEN)) {
+                val retrying = screen.busyAction == "gardenRetry"
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+                    Button(
+                        onClick = viewModel::retryGardenAutomation,
+                        enabled = workspace.online && workspace.maintenance?.enabled != true &&
+                            (account != null || status != null) && screen.busyAction.isBlank() && !screen.savingPolicy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (retrying) "正在重新连接游戏…" else "重连并重试收花、摸花")
+                    }
+                    if (screen.gardenRetryMessage.isNotBlank()) {
+                        Text(
+                            screen.gardenRetryMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                    }
+                }
+            }
             if (deleting) {
                 DeletionProgressCard(status?.deletionFailed ?: account?.deletionFailed ?: false, status?.takeIf { it.hasDeletionProgress() }?.deletionProgress, Modifier.padding(horizontal = 16.dp, vertical = 6.dp))
             } else {

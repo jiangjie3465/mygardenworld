@@ -24,6 +24,7 @@ data class WorkspaceScreenState(
     val policyLoading: Boolean = false,
     val savingPolicy: Boolean = false,
     val busyAction: String = "",
+    val gardenRetryMessage: String = "",
     val busyRaceTaskId: Long = 0,
     val busyRaceDeleteId: Long = 0,
     val raceMessage: String = "",
@@ -114,6 +115,20 @@ class WorkspaceViewModel(private val container: AppContainer, val accountId: Lon
     }
 
     fun connect() = action("login") { container.accounts.connect(accountId); loadAccount() }
+
+    fun retryGardenAutomation() = action("gardenRetry") {
+        _state.update { it.copy(gardenRetryMessage = "") }
+        val account = container.accounts.connect(accountId)
+        _state.update {
+            it.copy(
+                account = account,
+                policy = it.policy?.toBuilder()?.setAutomationEnabled(true)?.build(),
+                gardenRetryMessage = if (account.connected) "已重新连接，正在按设置检查收花和摸花"
+                else "已提交重连，等待游戏连接恢复",
+            )
+        }
+        resync()
+    }
 
     fun disconnect() = action("logout") { container.accounts.disconnect(accountId); loadAccount() }
 
